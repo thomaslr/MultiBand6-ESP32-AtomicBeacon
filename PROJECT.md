@@ -29,19 +29,21 @@ ota_1,    app,  ota_1,   0x210000, 0x1f0000,
 
 ## 3. Wi-Fi Architecture & Lessons Learned from Plant-ESP32
 
-### 3.1 WPA3-SAE Stale Session Recovery
-- Following abrupt restarts or OTA reboots, modern routers and mesh access points (e.g., TP-Link Deco, ASUS AiMesh) frequently reject immediate reconnection attempts (`reason: 0x600`).
-- The firmware implements a 10-attempt retry loop with complete radio cycling (`wifi.disconnect()`, `wifi.stop()`, brief sleep, `wifi.start()`, `wifi.connect()`) before falling back.
+### 3.1 Mesh-Aware Station Connect & Stale Session Recovery
+- Modern routers and multi-node mesh systems (e.g., TP-Link Deco X20, ASUS AiMesh) frequently steer clients to distant satellites or reject immediate reconnections after a reboot (`reason: 0x600`).
+- `ClientConfiguration` uses `ScanMethod::CompleteScan(ScanSortMethod::Signal)` so the ESP32 scans all 2.4 GHz channels and selects the strongest BSSID (nearest mesh node).
+- During connection, the firmware keeps modem sleep disabled (`WIFI_PS_NONE`), cycles TX power across attempts (configured → `52` / 13.0 dBm → `44` / 11.0 dBm) to accommodate both weak-signal rooms and ESP32-C3 SuperMini PA/LDO droop, and retries indefinitely with progressive backoff (`5 s → 10 s → 20 s → 30 s`) while the STA radio is stopped between attempts.
+- Connected BSSID, channel, RSSI, attempt count, TX power, and `WifiEvent::StaDisconnected` reason codes are logged to serial and the Web Diagnostics console.
 
 ### 3.2 SoftAP Provisioning & Captive Portal
-- When no Wi-Fi credentials exist in NVS flash (or if connection fails), the device automatically starts SoftAP `TimeStation-Setup-XXXX` (using last 4 hex characters of the MAC address) at `192.168.4.1`.
+- SoftAP `TimeStation-Setup-XXXX` (`192.168.4.1`) starts automatically **only when no Wi-Fi credentials exist in NVS** (first flash or after Web UI Wi-Fi reset). Once credentials are saved, router outages stay in STA retry mode instead of opening an unprotected AP.
+- To enter AP Setup Mode on demand without erasing saved credentials, hold **SW1 (GPIO 3)** or **BOOT (GPIO 9)** for **5 seconds** (works both in normal operation and during Wi-Fi startup retries). This sets a one-shot `force_ap` NVS flag consumed immediately on reboot.
 - Captive portal detection endpoints (`/hotspot-detect.html`, `/generate_204`, `/gen_204`, `/ncsi.txt`, `/connecttest.txt`) serve `setup.html` directly to mobile devices upon connecting.
-- Nearby 2.4 GHz networks are scanned via `/api/scan` and presented in a dropdown.
-- Submissions to `/api/provision` write credentials to NVS and restart the device into station mode.
+- Nearby 2.4 GHz networks are scanned via `/api/scan`; submissions to `/api/provision` write credentials to NVS and restart into station mode.
 
-### 3.3 Self-Healing Recovery Timer
-- When saved credentials exist in NVS, remaining in SoftAP indefinitely after a temporary router power outage would strand the device.
-- A 5-minute watchdog timer automatically triggers `esp_restart()` to reconnect to the home router once it finishes rebooting.
+### 3.3 Manual AP Setup Timeout & Early Exit
+- When AP Setup Mode is entered via 5-second button hold while saved credentials exist in NVS, those credentials remain untouched unless new ones are submitted.
+- A **15-minute** (`900 s`) timer automatically triggers `esp_restart()` to reconnect to the saved Wi-Fi if nothing is entered; holding the button for 5 seconds again or power-cycling exits early immediately.
 
 ### 3.4 RF Noise Suppression & Rail Stability
 - **Standby Mode**: Wi-Fi 802.11 Modem-Sleep (`WIFI_PS_MIN_MODEM`) and CPU clock scaling to 80 MHz minimize power consumption and thermal rise.
@@ -55,9 +57,9 @@ ota_1,    app,  ota_1,   0x210000, 0x1f0000,
 
 | GPIO Pin | Function | Electrical Properties | Description |
 | :--- | :--- | :--- | :--- |
-| **GPIO 1** | `ANTENNA` | LEDC Ch 0 PWM | RF Carrier Output (40.0–77.5 kHz) driving C1815 booster or direct LC tank |
-| **GPIO 3** | `SYNC_BUTTON` | Input (Pull-Up, Active LOW) | Tactile push button SW1 / External header J3 with 50ms software debounce |
-| **GPIO 8** | `STATUS_LED` | LEDC Ch 1 PWM (Active LOW) | Breathing nightstand wave during broadcast; 100% dark in standby |
+| **GPIO 1** | `ANTENNA` | LEDC Ch 0 PWM (`1-bit`) | RF Carrier Output (40.0–77.5 kHz, `< 0.12 Hz` precision) driving C1815 booster or direct LC tank |
+| **GPIO 3 / GPIO 9** | `SYNC_BUTTON` / `BOOT` | Input (Pull-Up, Active LOW) | Short press (`< 1.5s`): toggle 15m broadcast; 5s hold: enter/exit AP Setup Mode |
+| **GPIO 8** | `STATUS_LED` | LEDC Ch 1 PWM (Active LOW) | Breathing wave (TX), 10s double-pulse (Wi-Fi OK), 2s pulse (Wi-Fi lost), 400ms blink (AP Setup), solid ON (5s hold ACK) |
 | **GPIO 4** | `I2C SDA` | Open-Drain (4.7 kΩ Pull-Up) | Optional I2C Display Header J2 |
 | **GPIO 5** | `I2C SCL` | Open-Drain (4.7 kΩ Pull-Up) | Optional I2C Display Header J2 |
 
@@ -77,8 +79,8 @@ ota_1,    app,  ota_1,   0x210000, 0x1f0000,
 | :--- | :--- | :--- | :--- |
 | `/api/status` | `GET` | None | Returns transmitter state, active station, frequencies, clocks, and Wi-Fi RSSI |
 | `/api/config` | `GET` | None | Returns full active `AppConfig` JSON |
-| `/api/config` | `POST` | JSON patch | Updates broadcast schedule, station, NTP, or Wi-Fi radio parameters in NVS |
-| `/api/transmit` | `POST` | None | Manually initiates RF time signal transmission |
+| `/api/config` | `POST` | JSON patch | Auto-saved updates to station, offset, schedule, NTP, or Wi-Fi parameters (skips no-op NVS writes) |
+| `/api/transmit` | `POST` | Optional `{"station":u8,"offset_hours":i32}` | Manually initiates 15-minute RF time signal transmission |
 | `/api/stop` | `POST` | None | Manually terminates active RF transmission |
 | `/api/scan` | `GET` | None | Returns JSON array of discovered 2.4 GHz network SSIDs |
 | `/api/provision` | `POST` | `{"ssid":"...","password":"..."}` | Saves Wi-Fi credentials to NVS and initiates reboot |

@@ -12,14 +12,13 @@
 - **Linker / Tools**: `ldproxy` and `espflash`.
 
 ## 3. Wi-Fi, Power & RF Stability Principles
-- **WPA3-SAE Stale Session Recovery**: Handle router stale leases / auth rejections (`reason: 0x600`) with a multi-attempt retry loop and full radio cycling before falling back to SoftAP.
-- **SoftAP Provisioning & Captive Portal**: If no credentials exist or router connection fails, start `TimeStation-Setup-XXXX` (192.168.4.1) serving a mobile-friendly captive portal for network configuration.
-- **Self-Healing Recovery Timer**: If credentials exist in NVS but connection fails, reboot every 5 minutes in SoftAP mode to reconnect when the router recovers.
+- **Mesh-Aware Indefinite STA Retry (No Auto-AP Fallback)**: When saved Wi-Fi credentials exist in NVS, connect using full-channel RSSI-sorted mesh scanning (`ScanMethod::CompleteScan(ScanSortMethod::Signal)`), `WIFI_PS_NONE` during association/DHCP, TX-power stepping (configured → 13 dBm → 11 dBm), and indefinite progressive backoff (`5s → 10s → 20s → 30s`) with full radio cycling between attempts. Never auto-fallback to SoftAP during router outages.
+- **SoftAP Provisioning & 5-Second Button Hold**: Start `TimeStation-Setup-XXXX` (`192.168.4.1`) automatically **only** when no saved credentials exist in NVS, or explicitly via a **5-second button hold** (SW1 GPIO 3 / BOOT GPIO 9) using a one-shot NVS `force_ap` flag (which preserves saved Wi-Fi credentials unless new ones are submitted, blinks a steady 400ms AP LED beacon, and auto-reboots back to saved Wi-Fi after 15 minutes).
 - **Power & RF Hygiene**:
   - Wi-Fi modem sleep enabled during standby.
-  - Wi-Fi modem sleep paused during active RF time broadcast to maintain clean 3.3V rail and eliminate 2.4 GHz burst jitter.
+  - Wi-Fi modem sleep paused during Wi-Fi startup association and active RF time broadcast to maintain clean 3.3V rail and eliminate 2.4 GHz burst jitter.
   - CPU clocked at 80 MHz for 50% dynamic power reduction.
-  - Antenna carrier generated via hardware LEDC PWM on GPIO 1.
+  - Antenna carrier generated via hardware 1-bit LEDC PWM (`LEDC_TIMER_1_BIT`) on GPIO 1 for `< 0.12 Hz` carrier precision across 40.0–77.5 kHz.
   - mDNS responder active at `http://timestation.local`.
 
 ## 4. Web Interface, HTTP Streaming & Multi-Client Concurrency (PERMANENT RULE)

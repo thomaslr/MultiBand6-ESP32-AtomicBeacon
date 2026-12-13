@@ -94,7 +94,7 @@ espflash write-bin 0x0 multiband6-beacon-factory.bin
 > **Why Wi-Fi & NTP are Essential:**  
 > The ESP32-C3 requires an active 2.4 GHz Wi-Fi connection to discipline its clock via Network Time Protocol (NTP) servers (`pool.ntp.org`). MultiBand 6 protocols transmit live date and time frames down to the exact second. The beacon must be positioned within range of your home Wi-Fi network so it can synchronize time on boot and before nightly broadcasts.
 
-When first powered on, the beacon creates its own Wi-Fi hotspot:
+When first powered on (with no saved Wi-Fi credentials), the beacon automatically creates its own Wi-Fi hotspot:
 
 1. On your smartphone or laptop, open Wi-Fi settings and connect to:
    $$\mathbf{TimeStation\text{-}Setup\text{-}XXXX}$$
@@ -103,14 +103,11 @@ When first powered on, the beacon creates its own Wi-Fi hotspot:
    **[http://192.168.4.1](http://192.168.4.1)**
 3. In the setup portal:
    * Select your home **2.4 GHz Wi-Fi network** from the list and enter the password.
-   * Choose your local **Atomic Time Station**:
-     * **WWVB** — USA & Canada (60 kHz)
-     * **DCF77** — Germany & Central Europe (77.5 kHz)
-     * **MSF** — United Kingdom (60 kHz)
-     * **JJY40 / JJY60** — Japan (Fukushima / Kyushu)
-     * **BPC** — China & East Asia (68.5 kHz)
    * Click **Save & Connect**.
 4. The ESP32 will reboot and connect to your home Wi-Fi.
+
+> [!TIP]
+> **Changing Wi-Fi Later (5-Second Button Hold):** Once Wi-Fi is saved, the beacon will **not** open a setup hotspot during temporary router outages—it keeps retrying your home Wi-Fi until the router comes back. To switch to a different Wi-Fi network anytime without losing your saved credentials, **hold the sync button (GPIO 3) or onboard `BOOT` button (GPIO 9) for 5 seconds** until the LED turns solid ON, then release. The beacon enters AP Setup Mode (steady 400 ms LED blink) and automatically returns to your old Wi-Fi after **15 minutes** (or hold 5 seconds again / power-cycle) if nothing is submitted.
 
 ---
 
@@ -124,8 +121,8 @@ $$\mathbf{http://timestation.local}$$
 
 You will see the live status dashboard:
 * **Current Atomic Time:** Disciplined by Stratum-1 NTP.
-* **Active Station:** Live frequency, modulation bitstream, and countdown.
-* **Nightly Auto-Broadcast:** Pre-configured for nighttime calibration (default 12:55 AM for 80 min) while you sleep.
+* **Active Station:** Live frequency, local station clock, and countdown. Changing your station, offset, or schedule **auto-saves** automatically.
+* **Nightly Auto-Broadcast:** Pre-configured for nighttime calibration (default `00:55` for `80 min`) while you sleep.
 
 ### 📱 Install as an App (PWA)
 TimeStation includes a full Progressive Web App manifest (`manifest.json`), app icons, and a Network-First Service Worker (`sw.js`):
@@ -142,7 +139,7 @@ TimeStation includes a full Progressive Web App manifest (`manifest.json`), app 
 1. Place your watch near the inductor antenna:
    * Casio G-Shocks usually have their internal ferrite rod antenna at the **12 o'clock** position (top of the watch face) or **9 o'clock**.
    * Aim the watch's internal antenna toward the inductor.
-2. In the web dashboard, click **"Broadcast Now"** to start a manual test transmission (or press the hardware button on **GPIO 3**).
+2. In the web dashboard, select the station matching your watch's Home City and click **"▶ Broadcast `<STATION>` (15m)"** to start a manual transmission (or short-press the hardware button on **GPIO 3** / **GPIO 9**).
 3. Trigger manual sync on your watch:
    * On most Casios, hold the bottom-right button until you hear a beep and see **`RC!`** or **`READY`** flashing on the display.
    * Within 2–5 minutes, the watch display will indicate **`GET`** or show the receiving signal level **`L1 / L2 / L3`**.

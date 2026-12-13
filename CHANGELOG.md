@@ -5,6 +5,13 @@ All notable changes to the MultiBand 6 ESP32 Atomic Beacon project will be docum
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Remove automatic SoftAP fallback on boot when Wi-Fi credentials are already saved; SoftAP now starts automatically only on first flash (no saved credentials) or on demand via 5-second button hold / Web UI reset
+- Upgrade Wi-Fi STA startup for multi-node mesh routers (e.g. TP-Link Deco X20): full-channel RSSI-sorted scan (`CompleteScan(Signal)`), TX-power stepping (configured → 13 dBm → 11 dBm), indefinite progressive retry backoff (`5s → 10s → 20s → 30s`) with full radio stop between retries, and BSSID/channel/RSSI + disconnect reason diagnostics
+- Update `README.md`, `QUICKSTART.md`, `PROJECT.md`, and `AGENTS.md` for all changes since `v0.1.22`
+
 ## [0.1.23] - 2026-12-13
 
 ### Changed

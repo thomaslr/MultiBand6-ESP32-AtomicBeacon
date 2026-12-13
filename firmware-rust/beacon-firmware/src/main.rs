@@ -492,7 +492,8 @@ fn main() -> anyhow::Result<()> {
             core::mem::forget(wifi_handle);
             core::mem::forget(_server);
 
-            // Recovery timer if saved credentials exist (15m when manually forced, 5m on automatic fallback)
+            // Recovery timer if saved credentials exist (SoftAP with saved creds is only entered via
+            // explicit 5s button hold; auto-reboots back to saved Wi-Fi after 15m if nothing is submitted)
             let start_time = std::time::Instant::now();
             let mut btn_stable_pressed = false;
             let mut btn_consecutive_low: u8 = 0;

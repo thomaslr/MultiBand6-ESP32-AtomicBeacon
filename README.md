@@ -438,10 +438,10 @@ This project is written in **100% pure Rust** targeting `riscv32imc-esp-espidf` 
 ### Architecture Overview
 * **`firmware-rust/beacon-core`**: A hardware-independent library containing the atomic time signal protocols (`BPC`, `WWVB`, `MSF`, `DCF77`, `JJY40`, `JJY60`), astronomical calendar math, and configuration schemas. Can be tested natively on macOS/Linux with standard `cargo test`.
 * **`firmware-rust/beacon-firmware`**: The embedded binary running on the ESP32-C3:
-  * **LEDC Hardware Carrier**: Modulates the RF magnetic carrier on **GPIO 1** with fractional divider precision at 80 MHz.
+  * **1-Bit LEDC Hardware Carrier**: Modulates the RF magnetic carrier on **GPIO 1** at 80 MHz using `LEDC_TIMER_1_BIT` (retaining all 8 fractional divider bits for `< 0.12 Hz` frequency accuracy across 40.0–77.5 kHz, essential for narrowband watch crystal filters on MSF and DCF77).
   * **High-Resolution 50ms Timer**: Drives the bitstream tick pulses with microsecond precision.
-  * **Status LED Nightstand Breathing Wave**: Smooth 4.0-second sine wave on GPIO 8 during active transmission; 100% dark in standby.
-  * **Bedside Manual Sync Button**: Tactile button on GPIO 3 (Active LOW) with software debounce.
+  * **Status LED Patterns (GPIO 8)**: Smooth 4.0-second breathing wave during broadcast, subtle 10-second double-pulse heartbeat when connected, 2-second pulse when disconnected, steady 400 ms on/off beacon in AP Setup Mode, and solid ON hold confirmation.
+  * **Bedside Sync & AP Setup Button**: Tactile button on GPIO 3 (or onboard BOOT on GPIO 9, Active LOW) — short press (`< 1.5s`) toggles a 15-minute manual broadcast; 5-second hold enters (or exits) AP Setup Mode without erasing saved Wi-Fi credentials.
   * **Embedded Web UI**: Pre-compresses assets with Gzip at build time, serving both raw and `.gz` payloads.
 
 ---
@@ -475,14 +475,20 @@ ota_1,    app,  ota_1,   0x210000, 0x1f0000,
 
 Learned from the `plant-esp32` architecture:
 
-### 1. WPA3-SAE Stale Session Recovery
-Modern routers and mesh nodes (e.g. TP-Link Deco, ASUS AiMesh) frequently reject immediate reconnections after a restart (`reason: 0x600`). The firmware implements a 10-attempt retry loop with complete radio cycling before falling back.
+### 1. Mesh-Aware Station Connect & Stale Session Recovery
+Modern routers and multi-node mesh systems (e.g. TP-Link Deco X20, ASUS AiMesh) frequently steer clients to weak satellite nodes or reject immediate reconnections after a reboot (`reason: 0x600`). To maximize first-try reliability:
+* **Full-Channel RSSI Mesh Scan (`CompleteScan(Signal)`):** Scans all 2.4 GHz channels and connects to the strongest BSSID (nearest mesh node) instead of grabbing the first node that answers.
+* **Modem Sleep OFF During Handshake:** Keeps `WIFI_PS_NONE` through STA association and DHCP, switching to `WIFI_PS_MIN_MODEM` only after an IP is obtained.
+* **TX-Power Stepping:** Cycles between the configured TX power, **13.0 dBm (`52`)**, and **11.0 dBm (`44`)** across retries to handle both weak-signal rooms and ESP32-C3 SuperMini PA/LDO droop at max power.
+* **Indefinite Progressive Retry (No Auto-AP Fallback):** Once Wi-Fi credentials are saved in NVS, the beacon retries STA connection indefinitely with progressive backoff (**5 s → 10 s → 20 s → 30 s**) and full radio power-down between attempts so the router can age out stale sessions — never spawning a rogue open hotspot during temporary router outages.
+* **Diagnostics Logging:** Logs connected BSSID, channel, RSSI, attempt count, TX power, and disconnect reason codes to both serial and the Web Diagnostics tab.
 
-### 2. First-Time SoftAP Provisioning & Captive Portal
-* If no credentials exist in NVS (or connection attempts fail), the device automatically starts SoftAP `TimeStation-Setup-XXXX` (using the last 4 characters of the MAC) at **192.168.4.1**.
-* Mobile devices opening the hotspot are automatically greeted by the captive portal (`setup.html`).
-* Users can scan nearby 2.4 GHz networks (`/api/scan`), pick their SSID, enter their password, and reboot the device directly into station mode.
-* **5-Minute Self-Healing Recovery Timer**: If credentials exist in NVS but the router was temporarily power-cycled, the beacon automatically reboots every 5 minutes in setup mode to reconnect once the router recovers.
+### 2. SoftAP Provisioning & Captive Portal (`TimeStation-Setup-XXXX`)
+* **First Flash Only (Automatic):** When no Wi-Fi credentials exist in NVS, the device automatically starts SoftAP `TimeStation-Setup-XXXX` (last 4 hex characters of the MAC) at **192.168.4.1** with captive portal detection (`setup.html`) and nearby 2.4 GHz network scanning (`/api/scan`).
+* **On-Demand Re-Entry (5-Second Button Hold):** Once configured, hold **SW1 (GPIO 3)** or **BOOT (GPIO 9)** for **5 seconds** (during normal operation or Wi-Fi retries) to enter AP Setup Mode using a one-shot NVS flag (`force_ap`). Your existing SSID and password remain **intact** unless you submit new credentials.
+  * While in AP Setup Mode, the status LED flashes a steady **400 ms ON / 400 ms OFF** beacon.
+  * **15-Minute Auto-Return:** If nothing is submitted within **15 minutes**, the beacon automatically reboots back into your saved Wi-Fi. You can also exit early anytime by holding the button for 5 seconds again or power-cycling the board.
+* **Web UI Reset:** Clicking **"Reset Wi-Fi (Setup Mode)"** on the Network tab erases saved credentials and reboots into SoftAP mode.
 
 ### 3. RF Noise Suppression & Power Hygiene
 * **Standby Mode**: 802.11 Modem-Sleep (`WIFI_PS_MIN_MODEM`) and 80 MHz CPU clock minimize power consumption (~15–20 mA average).
@@ -497,9 +503,10 @@ Modern routers and mesh nodes (e.g. TP-Link Deco, ASUS AiMesh) frequently reject
 The ESP32-C3 hosts an embedded single-page responsive web dashboard (`http://timestation.local`):
 
 ### 1. Broadcast Control Tab
-* **Station Selection:** Continuous broadcast on BPC, WWVB, MSF, DCF77, JJY40, or JJY60.
+* **Station Selection:** Continuous single-station broadcast on BPC, WWVB, MSF, DCF77, JJY40, or JJY60 (matching each watch's Home City timezone).
+* **Auto-Save Settings:** Changing station, timezone offset, schedule toggle, start time, or duration saves automatically to NVS (600 ms debounce for typed numbers, coalesced requests, and backend no-op guards to avoid unnecessary flash writes).
 * **Live Clocks:** Displays live synchronized UTC atomic time and local station time.
-* **Daily Schedule:** Configurable start time (e.g. `02:00 AM`) and duration.
+* **Daily Schedule:** Configurable start time (default `00:55 AM`) and duration (default `80 min`).
 
 ### 2. Network & Wi-Fi Settings Tab
 * **Active Status:** Live SSID, IP address, Gateway, RSSI signal meter, MAC address, and mDNS name.
@@ -515,7 +522,7 @@ The ESP32-C3 hosts an embedded single-page responsive web dashboard (`http://tim
 * Direct browser file upload of `multiband6-beacon.bin` with live progress bar.
 
 ### 4. Diagnostics & Live Log Console Tab
-* **Live System Log Terminal:** Monospaced real-time scrolling console showing NTP synchronizations, carrier phase tuning, and Wi-Fi health without requiring a USB serial cable.
+* **Live System Log Terminal:** Monospaced real-time scrolling console showing NTP synchronizations, Wi-Fi connected BSSID/channel/RSSI and disconnect reason codes, button transitions, and config saves without requiring a USB serial cable.
 * **Hardware Telemetry:** Live free heap memory, minimum free heap watermark, Wi-Fi RSSI signal meter, and system uptime.
 * **Console Controls:** Auto-scroll toggle, one-click clipboard copy, and buffer clear.
 
@@ -566,8 +573,8 @@ If you use World Time mode on your watch:
 * **Offset $\ne$ 0:** Displays a prominent amber warning banner: `⚠️ Timezone Shift (±Nh): Adjusts watch display, but shifts its internal UTC reference. All World Time cities on MultiBand 6 watches will also be shifted by ±N hours!`
 
 ### 7. Broadcast Scheduling & Manual Test Mode
-* **Daily Scheduled Window:** Configurable start time (default `02:00 AM`) and duration. During idle periods, the ESP32 remains in low-power 802.11 Modem-Sleep standby (~15–20 mA) or optional deep sleep.
-* **On-Demand Test Broadcast:** A "Broadcast Now" button initiates an immediate test transmission with a live stage countdown.
+* **Daily Scheduled Window:** Configurable start time (default `00:55 AM`) and duration (default `80 min`). During idle periods, the ESP32 remains in low-power 802.11 Modem-Sleep standby (~15–20 mA).
+* **On-Demand Test Broadcast:** Clicking **"▶ Broadcast `<STATION>` (15m)"** (or short-pressing the hardware button on GPIO 3 / GPIO 9) flushes any pending auto-save and starts an immediate 15-minute broadcast with a live countdown.
 
 ### 8. Network Credentials & NTP Discipline
 * Wi-Fi SSID and Password can be reconfigured from the dashboard and saved directly to ESP32 non-volatile flash memory (NVS Preferences).
