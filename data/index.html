@@ -34,7 +34,7 @@
       <div class="header-title-row">
         <h1>📡 TimeStation</h1>
         <span class="badge badge-mdns" id="hostBadge" title="Device mDNS Address">timestation.local</span>
-        <span class="badge" id="versionBadge">v0.1.25</span>
+        <span class="badge" id="versionBadge">v0.1.26</span>
         <span class="badge badge-uptime" id="uptimeBadge" title="ESP32 System Uptime">⏱️ --</span>
         <button type="button" id="btnInstallApp" class="github-header-btn install-header-btn" title="Install TimeStation as a standalone app" hidden>
           <span>📲</span>
@@ -131,7 +131,7 @@
         <div class="form-group">
           <label for="offsetHours">
             Custom Time Offset (Hours)
-            <button type="button" class="info-btn" onclick="showInfo('Timezone Offset', '<p>Manual hourly shift relative to the station\'s native time. For example, if you are in Singapore (UTC+8) syncing a Japanese watch configured to JJY (UTC+9), set offset to <strong>-1</strong> to display Singapore local time!</p>')">i</button>
+            <button type="button" class="info-btn" onclick="showInfo('Timezone Offset', '<p>Manual hourly shift relative to the station\'s native time. For example, if you are in Singapore (UTC+8) syncing a Japanese watch configured to JJY (UTC+9), set offset to <strong>-1</strong> to display Singapore local time.</p><p style=&quot;margin-top:8px;color:#fbbf24;&quot;><strong>Note (World Time):</strong> Shifting the time with this offset shifts your watch\'s internal UTC baseline, so all other timezones in World Time mode will be shifted by the same amount. Keep offset at <strong>0</strong> if you rely on accurate World Time.</p>')">i</button>
           </label>
           <input type="number" id="offsetHours" name="offsetHours" min="-12" max="12" value="0" oninput="scheduleBroadcastAutoSave(false)" onchange="scheduleBroadcastAutoSave(true)">
         </div>
@@ -317,7 +317,7 @@
         <div class="status-grid">
           <div class="stat-item">
             <span class="stat-label">Firmware Version</span>
-            <span class="stat-val" id="otaFirmwareVersion">v0.1.25</span>
+            <span class="stat-val" id="otaFirmwareVersion">v0.1.26</span>
           </div>
           <div class="stat-item">
             <span class="stat-label">Running Flash Slot</span>

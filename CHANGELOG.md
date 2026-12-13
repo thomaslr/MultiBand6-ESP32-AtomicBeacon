@@ -5,6 +5,11 @@ All notable changes to the MultiBand 6 ESP32 Atomic Beacon project will be docum
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.26] - 2026-12-13
+
+### Changed
+- Clarify in the Web UI Timezone Offset popover that non-zero offsets shift the watch's internal UTC baseline and all World Time cities by the same amount
+
 ## [0.1.25] - 2026-12-13
 
 ### Fixed
