@@ -19,6 +19,8 @@ use std::ffi::CString;
 use beacon_core::config::WifiConfig;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::modem::Modem;
+use esp_idf_svc::ipv4;
+use esp_idf_svc::netif::{EspNetif, NetifConfiguration, NetifStack};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::{
     esp_netif_get_handle_from_ifkey, esp_netif_set_hostname, esp_wifi_get_max_tx_power,
@@ -28,7 +30,7 @@ use esp_idf_svc::sys::{
 };
 use esp_idf_svc::wifi::{
     AccessPointConfiguration, AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi,
-    ScanMethod, ScanSortMethod, WifiEvent,
+    ScanMethod, ScanSortMethod, WifiDriver, WifiEvent,
 };
 use log::{info, warn};
 
@@ -237,7 +239,21 @@ pub fn start_wifi(
         })
         .ok();
 
-    let esp_wifi = EspWifi::new(modem, sys_loop.clone(), nvs)?;
+    // Configure SoftAP netif explicitly to 192.168.4.1/24 (esp-idf-svc defaults to 192.168.71.1)
+    let mut ap_netif_conf = NetifConfiguration::wifi_default_router();
+    ap_netif_conf.ip_configuration = Some(ipv4::Configuration::Router(ipv4::RouterConfiguration {
+        subnet: ipv4::Subnet {
+            gateway: core::net::Ipv4Addr::new(192, 168, 4, 1),
+            mask: ipv4::Mask(24),
+        },
+        ..Default::default()
+    }));
+    let wifi_driver = WifiDriver::new(modem, sys_loop.clone(), nvs)?;
+    let esp_wifi = EspWifi::wrap_all(
+        wifi_driver,
+        EspNetif::new(NetifStack::Sta)?,
+        EspNetif::new_with_conf(&ap_netif_conf)?,
+    )?;
     let mut wifi = BlockingWifi::wrap(esp_wifi, sys_loop)?;
     let mut forced_by_button = force_ap;
 
