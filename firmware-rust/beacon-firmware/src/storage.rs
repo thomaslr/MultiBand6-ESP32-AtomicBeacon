@@ -10,6 +10,7 @@ use log::{error, info, warn};
 
 const CFG_NAMESPACE: &str = "beacon_cfg";
 const NVS_KEY_CONFIG: &str = "config_json";
+const NVS_KEY_FORCE_AP: &str = "force_ap";
 
 const WIFI_NAMESPACE: &str = "beacon_wifi";
 const NVS_KEY_SSID: &str = "wifi_ssid";
@@ -112,5 +113,30 @@ impl NvsConfigStorage {
             .map_err(|e| format!("Failed to erase Wi-Fi credentials: {}", e))?;
         info!("[NVS] Cleared Wi-Fi credentials from NVS");
         Ok(())
+    }
+
+    pub fn set_force_ap(&self, force: bool) -> Result<(), String> {
+        if force {
+            self.nvs_cfg
+                .set_u8(NVS_KEY_FORCE_AP, 1)
+                .map_err(|e| format!("Failed to set force_ap flag in NVS: {}", e))?;
+            info!("[NVS] Set one-shot Force AP Setup Mode flag");
+        } else {
+            self.nvs_cfg
+                .remove(NVS_KEY_FORCE_AP)
+                .map_err(|e| format!("Failed to clear force_ap flag in NVS: {}", e))?;
+        }
+        Ok(())
+    }
+
+    pub fn take_force_ap(&self) -> bool {
+        match self.nvs_cfg.get_u8(NVS_KEY_FORCE_AP) {
+            Ok(Some(v)) if v != 0 => {
+                let _ = self.nvs_cfg.remove(NVS_KEY_FORCE_AP);
+                info!("[NVS] Consumed one-shot Force AP Setup Mode flag");
+                true
+            }
+            _ => false,
+        }
     }
 }

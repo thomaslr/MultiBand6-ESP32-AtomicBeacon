@@ -53,9 +53,6 @@ pub struct AppConfig {
     pub broadcast_hour: u8,
     pub broadcast_minute: u8,
     pub broadcast_duration_min: u32,
-    pub carousel_enabled: bool,
-    pub carousel_mask: u8,
-    pub carousel_duration_min: u32,
     pub system: SystemConfig,
     pub wifi: WifiConfig,
 }
@@ -69,9 +66,6 @@ impl Default for AppConfig {
             broadcast_hour: 0,
             broadcast_minute: 55,
             broadcast_duration_min: 80,
-            carousel_enabled: false,
-            carousel_mask: 0x23, // BPC (0), WWVB (1), JJY60 (5)
-            carousel_duration_min: 15,
             system: SystemConfig::default(),
             wifi: WifiConfig::default(),
         }
@@ -86,11 +80,15 @@ pub struct ConfigPatch {
     pub schedule_enabled: Option<bool>,
     pub broadcast_time: Option<String>,
     pub broadcast_duration_min: Option<u32>,
-    pub carousel_enabled: Option<bool>,
-    pub carousel_mask: Option<u8>,
-    pub carousel_duration_min: Option<u32>,
     pub system: Option<SystemPatch>,
     pub wifi: Option<WifiPatch>,
+}
+
+/// Optional override payload for manual web broadcast (`POST /api/transmit`)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct TransmitRequest {
+    pub station: Option<u8>,
+    pub offset_hours: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -137,17 +135,6 @@ impl AppConfig {
                 self.broadcast_duration_min = dur;
             }
         }
-        if let Some(car_en) = patch.carousel_enabled {
-            self.carousel_enabled = car_en;
-        }
-        if let Some(mask) = patch.carousel_mask {
-            self.carousel_mask = mask;
-        }
-        if let Some(car_dur) = patch.carousel_duration_min {
-            if car_dur >= 1 {
-                self.carousel_duration_min = car_dur;
-            }
-        }
         if let Some(sys) = patch.system {
             if let Some(h) = sys.hostname {
                 let trimmed = h.trim();
@@ -173,5 +160,24 @@ impl AppConfig {
                 self.wifi.force_20mhz = ht20;
             }
         }
+    }
+
+    /// Build a configuration for a manual web broadcast, applying any valid
+    /// station or offset override from `req` without mutating `self`.
+    pub fn for_manual_broadcast(&self, req: Option<&TransmitRequest>) -> Self {
+        let mut cfg = self.clone();
+        if let Some(r) = req {
+            if let Some(st_val) = r.station {
+                if let Some(st) = TimeStation::from_u8(st_val) {
+                    cfg.station = st;
+                }
+            }
+            if let Some(off) = r.offset_hours {
+                if (-12..=12).contains(&off) {
+                    cfg.offset_hours = off;
+                }
+            }
+        }
+        cfg
     }
 }

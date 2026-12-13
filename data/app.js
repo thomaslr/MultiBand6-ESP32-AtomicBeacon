@@ -7,16 +7,27 @@
 // TimeStation MultiBand6 Atomic Beacon Frontend Logic
 
 const STATIONS = [
-  { name: "BPC (China 68.5 kHz)", freq: 68500, tzOffset: 28800 },
-  { name: "WWVB (USA 60.0 kHz)", freq: 60000, tzOffset: 0 },
-  { name: "MSF (UK 60.0 kHz)", freq: 60000, tzOffset: 0 },
-  { name: "DCF77 (Germany 77.5 kHz)", freq: 77500, tzOffset: 3600 },
-  { name: "JJY40 (Japan 40.0 kHz)", freq: 40000, tzOffset: 32400 },
-  { name: "JJY60 (Japan 60.0 kHz)", freq: 60000, tzOffset: 32400 }
+  { code: "BPC", name: "BPC (China 68.5 kHz)", freq: 68500, tzOffset: 28800 },
+  { code: "WWVB", name: "WWVB (USA 60.0 kHz)", freq: 60000, tzOffset: 0 },
+  { code: "MSF", name: "MSF (UK 60.0 kHz)", freq: 60000, tzOffset: 0 },
+  { code: "DCF77", name: "DCF77 (Germany 77.5 kHz)", freq: 77500, tzOffset: 3600 },
+  { code: "JJY40", name: "JJY40 (Japan 40.0 kHz)", freq: 40000, tzOffset: 32400 },
+  { code: "JJY60", name: "JJY60 (Japan 60.0 kHz)", freq: 60000, tzOffset: 32400 }
 ];
 
+function stationIdxFromConfig(station) {
+  if (typeof station === 'number') {
+    return (station >= 0 && station < STATIONS.length) ? station : 0;
+  }
+  if (typeof station === 'string') {
+    const map = { bpc: 0, wwvb: 1, msf: 2, dcf77: 3, jjy40: 4, jjy60: 5 };
+    const idx = map[station.toLowerCase()];
+    return idx !== undefined ? idx : 0;
+  }
+  return 0;
+}
+
 let isTransmitting = false;
-let carouselMode = false;
 let userOffsetHours = 0;
 let activeStationIdx = 0;
 let serverEpochSec = 0;
@@ -31,6 +42,11 @@ let currentFirmwareVersion = '0.1.22';
 let latestReleaseData = null;
 let logAutoRefreshInterval = null;
 let statusPollTimer = null;
+let broadcastAlertTimer = null;
+let broadcastAutoSaveTimer = null;
+let broadcastSaveInFlight = false;
+let broadcastSaveQueued = false;
+let activeBroadcastSavePromise = null;
 let dashboardInitialized = false;
 
 // Fetch helper with AbortController timeout so a dropped/stalled socket never hangs polling
@@ -117,20 +133,12 @@ function loadConfigToForm(cfg) {
   // Broadcast parameters
   if (cfg.station !== undefined) {
     const stEl = document.getElementById('station');
-    let stIdx = 0;
-    if (typeof cfg.station === 'number') {
-      stIdx = cfg.station;
-    } else if (typeof cfg.station === 'string') {
-      const map = { bpc: 0, wwvb: 1, msf: 2, dcf77: 3, jjy40: 4, jjy60: 5 };
-      stIdx = map[cfg.station.toLowerCase()] !== undefined ? map[cfg.station.toLowerCase()] : 0;
-    }
+    const stIdx = stationIdxFromConfig(cfg.station);
     if (stEl) stEl.value = String(stIdx);
-    activeStationIdx = stIdx;
   }
   if (cfg.offset_hours !== undefined) {
     const offEl = document.getElementById('offsetHours');
     if (offEl) offEl.value = String(cfg.offset_hours);
-    userOffsetHours = cfg.offset_hours;
   }
   if (cfg.schedule_enabled !== undefined) {
     const schEl = document.getElementById('scheduleEnabled');
@@ -146,21 +154,7 @@ function loadConfigToForm(cfg) {
     const bdEl = document.getElementById('broadcastDuration');
     if (bdEl) bdEl.value = String(cfg.broadcast_duration_min);
   }
-  if (cfg.carousel_enabled !== undefined) {
-    setBroadcastMode(cfg.carousel_enabled);
-  }
-  if (cfg.carousel_mask !== undefined) {
-    const ids = ['car_bpc', 'car_wwvb', 'car_msf', 'car_dcf77', 'car_jjy40', 'car_jjy60'];
-    for (let i = 0; i < 6; i++) {
-      const el = document.getElementById(ids[i]);
-      if (el) el.checked = !!(cfg.carousel_mask & (1 << i));
-    }
-  }
-  if (cfg.carousel_duration_min !== undefined) {
-    const cdEl = document.getElementById('carouselDuration');
-    if (cdEl) cdEl.value = String(cfg.carousel_duration_min);
-  }
-  updateCarouselCalc();
+  updateTransmitControls();
 
   // NTP parameters
   if (cfg.system && cfg.system.ntp_server) {
@@ -207,14 +201,12 @@ async function pollStatus() {
 
     const activeSt = data.active_station !== undefined ? data.active_station : (data.activeStation || 0);
     const offsetH = data.offset_hours !== undefined ? data.offset_hours : (data.offsetHours || 0);
-    const carEn = data.carousel_enabled !== undefined ? data.carousel_enabled : (data.carouselEnabled || false);
     const epSec = data.epoch_sec !== undefined ? data.epoch_sec : (data.epochSec || Math.floor(Date.now() / 1000));
     const totRemain = data.total_remain_sec !== undefined ? data.total_remain_sec : (data.totalRemainSec || 0);
 
     isTransmitting = !!data.transmitting;
     activeStationIdx = activeSt;
     userOffsetHours = offsetH;
-    carouselMode = carEn;
     serverEpochSec = epSec;
     clientEpochBaseMs = Date.now();
     transmitRemainSec = totRemain;
@@ -294,31 +286,10 @@ function updateStatusDisplay(data) {
     diagGpio9.style.color = data.gpio9_level === 0 ? 'var(--accent)' : 'inherit';
   }
 
-  const carEn = data.carousel_enabled !== undefined ? data.carousel_enabled : (data.carouselEnabled || false);
-  document.getElementById('activeStation').innerText = carEn
-    ? `🔄 ${st.name}`
-    : st.name;
+  document.getElementById('activeStation').innerText = st.name;
 
   const freq = data.carrier_freq || data.carrierFreq || st.freq;
   document.getElementById('carrierFreq').innerText = freq.toLocaleString() + ' Hz';
-
-  // Carousel progress
-  const progressBox = document.getElementById('carouselProgressBox');
-  const carStages = data.carousel_total_stages !== undefined ? data.carousel_total_stages : (data.carouselTotalStages || 1);
-  const carStage = data.carousel_stage !== undefined ? data.carousel_stage : (data.carouselStage || 1);
-  const stageRemain = data.stage_remain_sec !== undefined ? data.stage_remain_sec : (data.stageRemainSec || 0);
-
-  if (data.transmitting && carEn && carStages > 1) {
-    progressBox.style.display = 'block';
-    document.getElementById('carouselStageLabel').innerText =
-      `Stage ${carStage}/${carStages}: ${st.name}`;
-    const min = Math.floor(stageRemain / 60);
-    const sec = stageRemain % 60;
-    document.getElementById('carouselTimeRemain').innerText =
-      `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')} remain`;
-  } else {
-    progressBox.style.display = 'none';
-  }
 
   // Network stats
   if (data.ip) document.getElementById('netIp').innerText = data.ip;
@@ -383,11 +354,43 @@ function tickClock() {
 }
 
 // --- Broadcast Control Actions ---
+function getSelectedStationAndOffset() {
+  const stEl = document.getElementById('station');
+  const offEl = document.getElementById('offsetHours');
+  const rawSt = stEl ? parseInt(stEl.value, 10) : 0;
+  const station = (!Number.isNaN(rawSt) && rawSt >= 0 && rawSt < STATIONS.length) ? rawSt : 0;
+  const rawOff = offEl ? parseInt(offEl.value, 10) : 0;
+  const offset_hours = Number.isNaN(rawOff) ? 0 : Math.max(-12, Math.min(12, rawOff));
+  return { station, offset_hours };
+}
+
+function updateTransmitControls() {
+  const { station } = getSelectedStationAndOffset();
+  const st = STATIONS[station] || STATIONS[0];
+  const btnTransmit = document.getElementById('btnTransmit');
+  if (btnTransmit) {
+    btnTransmit.innerText = `▶ Broadcast ${st.code} (15m)`;
+  }
+}
+
 async function triggerTransmit() {
+  if (broadcastAutoSaveTimer) {
+    clearTimeout(broadcastAutoSaveTimer);
+    broadcastAutoSaveTimer = null;
+    await saveBroadcastConfig();
+  } else if (activeBroadcastSavePromise) {
+    await activeBroadcastSavePromise;
+  }
+
+  const { station, offset_hours } = getSelectedStationAndOffset();
   try {
-    const res = await fetch('/api/transmit', { method: 'POST' });
+    const res = await fetch('/api/transmit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ station, offset_hours })
+    });
     if (!res.ok) throw new Error('Start failed');
-    pollStatus();
+    await pollStatus();
   } catch (e) {
     alert('Failed to start broadcast: ' + e.message);
   }
@@ -397,79 +400,165 @@ async function triggerStop() {
   try {
     const res = await fetch('/api/stop', { method: 'POST' });
     if (!res.ok) throw new Error('Stop failed');
-    pollStatus();
+    await pollStatus();
   } catch (e) {
     alert('Failed to stop broadcast: ' + e.message);
   }
 }
 
-function setBroadcastMode(isCarousel) {
-  carouselMode = isCarousel;
-  document.getElementById('btnModeSingle').classList.toggle('active', !isCarousel);
-  document.getElementById('btnModeCarousel').classList.toggle('active', isCarousel);
-  document.getElementById('singleStationSection').style.display = isCarousel ? 'none' : 'block';
-  document.getElementById('carouselSection').style.display = isCarousel ? 'block' : 'none';
-  updateCarouselCalc();
-}
-
-function onStationSelectChange() {
-  const idx = parseInt(document.getElementById('station').value);
-  activeStationIdx = idx;
-  const st = STATIONS[idx];
-  document.getElementById('activeStation').innerText = st.name;
-  document.getElementById('carrierFreq').innerText = st.freq.toLocaleString() + ' Hz';
-}
-
-function updateCarouselCalc() {
-  let count = 0;
-  for (let i = 0; i < 6; i++) {
-    const ids = ['car_bpc', 'car_wwvb', 'car_msf', 'car_dcf77', 'car_jjy40', 'car_jjy60'];
-    const el = document.getElementById(ids[i]);
-    if (el && el.checked) count++;
+function scheduleBroadcastAutoSave(immediate = false) {
+  updateTransmitControls();
+  if (broadcastAutoSaveTimer) {
+    clearTimeout(broadcastAutoSaveTimer);
+    broadcastAutoSaveTimer = null;
   }
-  const dur = parseInt(document.getElementById('carouselDuration').value) || 15;
-  const total = count * dur;
-  document.getElementById('carouselTotalCalc').innerText =
-    `${total} minutes (${count} stations × ${dur} min)`;
+  if (immediate) {
+    void saveBroadcastConfig();
+  } else {
+    broadcastAutoSaveTimer = setTimeout(() => {
+      broadcastAutoSaveTimer = null;
+      void saveBroadcastConfig();
+    }, 600);
+  }
+}
+
+function readValidatedBroadcastPayload() {
+  const stEl = document.getElementById('station');
+  const rawSt = stEl ? parseInt(stEl.value, 10) : 0;
+  if (Number.isNaN(rawSt) || rawSt < 0 || rawSt >= STATIONS.length) return null;
+
+  const offEl = document.getElementById('offsetHours');
+  const offStr = offEl ? offEl.value.trim() : '';
+  if (!/^-?\d+$/.test(offStr)) return null;
+  const offset_hours = parseInt(offStr, 10);
+  if (offset_hours < -12 || offset_hours > 12) return null;
+
+  const timeEl = document.getElementById('broadcastTime');
+  const broadcast_time = timeEl ? timeEl.value.trim() : '';
+  if (!/^\d{2}:\d{2}$/.test(broadcast_time)) return null;
+  const [bhStr, bmStr] = broadcast_time.split(':');
+  const broadcast_hour = parseInt(bhStr, 10);
+  const broadcast_minute = parseInt(bmStr, 10);
+  if (broadcast_hour < 0 || broadcast_hour > 23 || broadcast_minute < 0 || broadcast_minute > 59) {
+    return null;
+  }
+
+  const durEl = document.getElementById('broadcastDuration');
+  const durStr = durEl ? durEl.value.trim() : '';
+  if (!/^\d+$/.test(durStr)) return null;
+  const broadcast_duration_min = parseInt(durStr, 10);
+  if (broadcast_duration_min < 1 || broadcast_duration_min > 240) return null;
+
+  const schEl = document.getElementById('scheduleEnabled');
+  const schedule_enabled = schEl ? !!schEl.checked : true;
+
+  return {
+    station: rawSt,
+    offset_hours,
+    schedule_enabled,
+    broadcast_time,
+    broadcast_hour,
+    broadcast_minute,
+    broadcast_duration_min
+  };
+}
+
+function isBroadcastConfigUnchanged(parsed) {
+  if (!appConfig || appConfig.station === undefined) return false;
+  return (
+    stationIdxFromConfig(appConfig.station) === parsed.station &&
+    (appConfig.offset_hours ?? 0) === parsed.offset_hours &&
+    !!appConfig.schedule_enabled === parsed.schedule_enabled &&
+    appConfig.broadcast_hour === parsed.broadcast_hour &&
+    appConfig.broadcast_minute === parsed.broadcast_minute &&
+    appConfig.broadcast_duration_min === parsed.broadcast_duration_min
+  );
 }
 
 async function saveBroadcastConfig(e) {
-  e.preventDefault();
-  const alertBox = document.getElementById('broadcastAlert');
-  alertBox.style.display = 'none';
+  if (e) e.preventDefault();
+  if (broadcastAutoSaveTimer) {
+    clearTimeout(broadcastAutoSaveTimer);
+    broadcastAutoSaveTimer = null;
+  }
 
-  let mask = 0;
-  const ids = ['car_bpc', 'car_wwvb', 'car_msf', 'car_dcf77', 'car_jjy40', 'car_jjy60'];
-  for (let i = 0; i < 6; i++) {
-    const el = document.getElementById(ids[i]);
-    if (el && el.checked) mask |= (1 << i);
+  if (broadcastSaveInFlight) {
+    broadcastSaveQueued = true;
+    return activeBroadcastSavePromise;
+  }
+
+  const parsed = readValidatedBroadcastPayload();
+  if (!parsed) return;
+  if (isBroadcastConfigUnchanged(parsed)) return;
+
+  const alertBox = document.getElementById('broadcastAlert');
+  if (broadcastAlertTimer) {
+    clearTimeout(broadcastAlertTimer);
+    broadcastAlertTimer = null;
   }
 
   const payload = {
-    station: parseInt(document.getElementById('station').value),
-    offset_hours: parseInt(document.getElementById('offsetHours').value),
-    schedule_enabled: document.getElementById('scheduleEnabled').checked,
-    broadcast_time: document.getElementById('broadcastTime').value,
-    broadcast_duration_min: parseInt(document.getElementById('broadcastDuration').value),
-    carousel_enabled: carouselMode,
-    carousel_mask: mask,
-    carousel_duration_min: parseInt(document.getElementById('carouselDuration').value)
+    station: parsed.station,
+    offset_hours: parsed.offset_hours,
+    schedule_enabled: parsed.schedule_enabled,
+    broadcast_time: parsed.broadcast_time,
+    broadcast_duration_min: parsed.broadcast_duration_min
   };
 
-  try {
-    const res = await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) throw new Error('Save failed');
-    alertBox.className = 'alert success';
-    alertBox.innerText = '✓ Broadcast configuration saved successfully!';
-    pollStatus();
-  } catch (err) {
-    alertBox.className = 'alert error';
-    alertBox.innerText = '✗ Error saving configuration: ' + err.message;
+  broadcastSaveInFlight = true;
+  if (alertBox) {
+    alertBox.className = 'alert';
+    alertBox.innerText = 'Saving…';
+    alertBox.style.display = 'block';
   }
+
+  const runSave = (async () => {
+    try {
+      const res = await fetchWithTimeout('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }, 6000);
+      if (!res.ok) throw new Error('Save failed');
+
+      if (!appConfig) appConfig = {};
+      Object.assign(appConfig, {
+        station: parsed.station,
+        offset_hours: parsed.offset_hours,
+        schedule_enabled: parsed.schedule_enabled,
+        broadcast_hour: parsed.broadcast_hour,
+        broadcast_minute: parsed.broadcast_minute,
+        broadcast_duration_min: parsed.broadcast_duration_min
+      });
+      updateTransmitControls();
+
+      if (alertBox) {
+        alertBox.className = 'alert success';
+        alertBox.innerText = isTransmitting
+          ? '✓ Saved — will apply on next broadcast'
+          : '✓ Settings saved automatically';
+        alertBox.style.display = 'block';
+        broadcastAlertTimer = setTimeout(() => { alertBox.style.display = 'none'; }, 3000);
+      }
+      await pollStatus();
+    } catch (err) {
+      if (alertBox) {
+        alertBox.className = 'alert error';
+        alertBox.innerText = '✗ Auto-save failed: ' + err.message;
+        alertBox.style.display = 'block';
+      }
+    } finally {
+      broadcastSaveInFlight = false;
+      activeBroadcastSavePromise = null;
+      if (broadcastSaveQueued) {
+        broadcastSaveQueued = false;
+        await saveBroadcastConfig();
+      }
+    }
+  })();
+
+  activeBroadcastSavePromise = runSave;
+  return runSave;
 }
 
 // --- Network & Wi-Fi Actions ---
@@ -979,11 +1068,13 @@ function uploadOtaBinary() {
     if (xhr.status >= 200 && xhr.status < 300) {
       alertBox.className = 'alert success';
       alertBox.innerText = '✓ Upload complete and flashed! Device is restarting...';
+      alertBox.style.display = 'block';
     } else {
       btn.disabled = false;
       bar.style.display = 'none';
       alertBox.className = 'alert error';
       alertBox.innerText = '✗ Upload error: ' + xhr.responseText;
+      alertBox.style.display = 'block';
     }
   };
 
@@ -992,6 +1083,7 @@ function uploadOtaBinary() {
     bar.style.display = 'none';
     alertBox.className = 'alert error';
     alertBox.innerText = '✗ Upload failed due to network error.';
+    alertBox.style.display = 'block';
   };
 
   xhr.send(file);

@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Robert Longbottom (@thomaslr)
 // Commercial licensing available — see LICENSE for details.
 
-use beacon_core::protocols::{generate_frame, TimeStation, TIMEPROTO_MAX_LEVEL_BYTES};
+use beacon_core::protocols::{
+    generate_frame, get_tick_level, TimeStation, TIMEPROTO_MAX_LEVEL_BYTES, TSIG_TICKS_PER_SEC,
+};
 
 const TEST_EPOCH: u64 = 1791289800; // 2026-10-06 12:30:00 UTC
 
@@ -117,5 +119,52 @@ fn test_all_station_encoders_match_c_oracle() {
         let (buf, num_ticks) = generate_frame(station, TEST_EPOCH, 0, 0);
         assert_eq!(num_ticks, 1200, "Station {} tick count mismatch", name);
         assert_eq!(&buf[..], &expected_buf[..], "Station {} bitstream mismatch", name);
+    }
+}
+
+#[test]
+fn test_msf_dut1_encodes_bit_b_with_bit_a_zero() {
+    let (pos_buf, _) = generate_frame(TimeStation::Msf, TEST_EPOCH, 0, 300);
+    for sec in 1..=16 {
+        let base = sec * TSIG_TICKS_PER_SEC;
+        let expect_bit_b = (1..=3).contains(&sec);
+        for t in 0..TSIG_TICKS_PER_SEC {
+            let expected = if t < 2 {
+                false
+            } else if t < 4 {
+                true // Bit A is always 0 for seconds 1..=16
+            } else if t < 6 {
+                !expect_bit_b
+            } else {
+                true
+            };
+            assert_eq!(
+                get_tick_level(&pos_buf, base + t),
+                expected,
+                "MSF +300ms mismatch at sec {sec} tick {t}"
+            );
+        }
+    }
+
+    let (neg_buf, _) = generate_frame(TimeStation::Msf, TEST_EPOCH, 0, -200);
+    for sec in 1..=16 {
+        let base = sec * TSIG_TICKS_PER_SEC;
+        let expect_bit_b = (9..=10).contains(&sec);
+        for t in 0..TSIG_TICKS_PER_SEC {
+            let expected = if t < 2 {
+                false
+            } else if t < 4 {
+                true // Bit A is always 0 for seconds 1..=16
+            } else if t < 6 {
+                !expect_bit_b
+            } else {
+                true
+            };
+            assert_eq!(
+                get_tick_level(&neg_buf, base + t),
+                expected,
+                "MSF -200ms mismatch at sec {sec} tick {t}"
+            );
+        }
     }
 }

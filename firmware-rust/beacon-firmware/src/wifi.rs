@@ -29,7 +29,67 @@ use esp_idf_svc::wifi::{
 };
 use log::{info, warn};
 
+use crate::led::{StatusLed, WifiLedMode};
+use crate::pins::{PIN_BOOT_BUTTON, PIN_SYNC_BUTTON};
 use crate::storage::WifiCredentials;
+
+const AP_HOLD_DURATION_MS: u32 = 5_000;
+
+fn is_any_button_pressed() -> bool {
+    unsafe {
+        esp_idf_svc::sys::gpio_get_level(PIN_SYNC_BUTTON) == 0
+            || esp_idf_svc::sys::gpio_get_level(PIN_BOOT_BUTTON) == 0
+    }
+}
+
+fn wait_for_buttons_released() {
+    let mut consecutive_high: u8 = 0;
+    while consecutive_high < 5 {
+        if !is_any_button_pressed() {
+            consecutive_high += 1;
+        } else {
+            consecutive_high = 0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn now_ms() -> u32 {
+    unsafe { (esp_idf_svc::sys::esp_timer_get_time() / 1000) as u32 }
+}
+
+fn check_ap_hold(status_led: &StatusLed, hold_start_ms: &mut Option<u32>, now: u32) -> bool {
+    if is_any_button_pressed() {
+        let start = *hold_start_ms.get_or_insert(now);
+        if now.saturating_sub(start) >= AP_HOLD_DURATION_MS {
+            warn!("[WIFI] Button held 5s during Wi-Fi startup — aborting retries and launching AP Setup Mode.");
+            status_led.set_solid_on();
+            wait_for_buttons_released();
+            status_led.reset_to_standby();
+            return true;
+        }
+    } else {
+        *hold_start_ms = None;
+    }
+    false
+}
+
+fn sleep_or_abort_for_ap(
+    duration_ms: u32,
+    status_led: &StatusLed,
+    hold_start_ms: &mut Option<u32>,
+) -> bool {
+    let start_wait = now_ms();
+    while now_ms().saturating_sub(start_wait) < duration_ms {
+        let t = now_ms();
+        if check_ap_hold(status_led, hold_start_ms, t) {
+            return true;
+        }
+        status_led.update(false, WifiLedMode::Disconnected, t);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
 
 pub fn apply_wifi_radio_config(cfg: &WifiConfig) {
     unsafe {
@@ -62,6 +122,7 @@ pub enum WifiState {
         ap_ssid: String,
         scanned_ssids: Vec<String>,
         wifi_handle: BlockingWifi<EspWifi<'static>>,
+        forced_by_button: bool,
     },
 }
 
@@ -72,12 +133,17 @@ pub fn start_wifi(
     saved_creds: Option<WifiCredentials>,
     hostname: &str,
     wifi_cfg: &WifiConfig,
+    force_ap: bool,
+    status_led: &StatusLed,
 ) -> Result<WifiState, esp_idf_svc::sys::EspError> {
     let esp_wifi = EspWifi::new(modem, sys_loop.clone(), nvs)?;
     let mut wifi = BlockingWifi::wrap(esp_wifi, sys_loop)?;
+    let mut forced_by_button = force_ap;
 
-    // 1. If saved credentials exist, attempt Station Mode first
-    if let Some(creds) = saved_creds {
+    // 1. If saved credentials exist (and AP Setup Mode wasn't forced), attempt Station Mode first
+    if force_ap {
+        info!("[WIFI] Force AP Setup Mode requested; skipping saved Wi-Fi connection.");
+    } else if let Some(creds) = saved_creds {
         info!("[WIFI] Attempting connection to saved network: '{}'", creds.ssid);
 
         let client_config = ClientConfiguration {
@@ -110,6 +176,7 @@ pub fn start_wifi(
                 set_sta_hostname(hostname);
 
                 const MAX_STA_ATTEMPTS: u32 = 10;
+                let mut hold_start_ms: Option<u32> = None;
                 for attempt in 1..=MAX_STA_ATTEMPTS {
                     if attempt > 1 {
                         warn!(
@@ -118,7 +185,10 @@ pub fn start_wifi(
                         );
                         let _ = wifi.disconnect();
                         let _ = wifi.stop();
-                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        if sleep_or_abort_for_ap(500, status_led, &mut hold_start_ms) {
+                            forced_by_button = true;
+                            break;
+                        }
                         let _ = wifi.start();
                         unsafe {
                             let _ = esp_wifi_set_max_tx_power(wifi_cfg.tx_power);
@@ -130,7 +200,15 @@ pub fn start_wifi(
                             let _ = esp_wifi_set_bandwidth(wifi_interface_t_WIFI_IF_STA, bw);
                             let _ = esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE);
                         }
-                        std::thread::sleep(std::time::Duration::from_secs(14));
+                        if sleep_or_abort_for_ap(14_000, status_led, &mut hold_start_ms) {
+                            forced_by_button = true;
+                            break;
+                        }
+                    }
+
+                    if check_ap_hold(status_led, &mut hold_start_ms, now_ms()) {
+                        forced_by_button = true;
+                        break;
                     }
 
                     if let Ok(()) = wifi.connect() {
@@ -150,8 +228,15 @@ pub fn start_wifi(
                             }
                         }
                     }
+
+                    if check_ap_hold(status_led, &mut hold_start_ms, now_ms()) {
+                        forced_by_button = true;
+                        break;
+                    }
                 }
-                warn!("[WIFI] Failed to connect to saved network after {} attempts", MAX_STA_ATTEMPTS);
+                if !forced_by_button {
+                    warn!("[WIFI] Failed to connect to saved network after {} attempts", MAX_STA_ATTEMPTS);
+                }
                 let _ = wifi.stop();
             }
         }
@@ -210,6 +295,7 @@ pub fn start_wifi(
         ap_ssid,
         scanned_ssids,
         wifi_handle: wifi,
+        forced_by_button,
     })
 }
 

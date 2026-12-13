@@ -639,68 +639,6 @@ input:checked + .slider:before {
   background: #ffffff;
 }
 
-/* Radio Cards (Single vs Carousel) */
-.mode-toggle {
-  display: flex;
-  gap: 8px;
-  background: var(--input-bg);
-  padding: 4px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.5);
-}
-
-.mode-btn {
-  flex: 1;
-  padding: 9px 12px;
-  font-size: 13px;
-  font-weight: 600;
-  background: transparent;
-  border: none;
-  color: var(--text-muted);
-  border-radius: 8px;
-  cursor: pointer;
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.mode-btn.active {
-  background: var(--card-bg);
-  color: var(--accent);
-  border: 1px solid var(--border);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.1);
-}
-
-/* Carousel Station Checkbox Grid */
-.station-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 9px;
-}
-
-.station-check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: linear-gradient(145deg, #150d24, #0b0714);
-  padding: 10px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  font-size: 13px;
-  cursor: pointer;
-  transition: all 0.2s;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-}
-.station-check:hover {
-  border-color: var(--accent);
-  box-shadow: 0 0 8px rgba(192, 132, 252, 0.2);
-}
-
-.station-check input {
-  accent-color: var(--accent);
-  width: 16px;
-  height: 16px;
-}
-
 /* Info Icon */
 .info-btn {
   background: rgba(192, 132, 252, 0.1);

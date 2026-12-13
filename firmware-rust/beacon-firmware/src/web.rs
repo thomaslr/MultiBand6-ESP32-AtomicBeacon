@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use beacon_core::config::{AppConfig, ConfigPatch};
+use beacon_core::config::{AppConfig, ConfigPatch, TransmitRequest};
 use embedded_svc::http::server::Request;
 use embedded_svc::http::{Headers, Method};
 use embedded_svc::io::{Read, Write};
@@ -150,10 +150,6 @@ struct StatusResponse {
     epoch_sec: u64,
     uptime_sec: u32,
     ntp_synced: bool,
-    carousel_enabled: bool,
-    carousel_stage: usize,
-    carousel_total_stages: usize,
-    stage_remain_sec: u32,
     total_remain_sec: u32,
     ip: String,
     wifi_ssid: String,
@@ -215,8 +211,16 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
         let app = s_status.lock().unwrap();
         let c_state = &app.carrier.state;
         let is_tx = c_state.is_transmitting.load(Ordering::Relaxed);
-        let station = *c_state.active_station.lock().unwrap();
-        let freq = c_state.carrier_freq_hz.load(Ordering::Relaxed);
+        let (station, freq, offset_hours) = if is_tx {
+            (
+                *c_state.active_station.lock().unwrap(),
+                c_state.carrier_freq_hz.load(Ordering::Relaxed),
+                *c_state.user_offset_hours.lock().unwrap(),
+            )
+        } else {
+            let st = app.config.station;
+            (st, st.carrier_freq_hz(), app.config.offset_hours)
+        };
         let now_sec = unsafe { esp_idf_svc::sys::time(core::ptr::null_mut()) as u32 };
         let uptime_sec = unsafe { (esp_idf_svc::sys::esp_timer_get_time() / 1_000_000) as u32 };
 
@@ -228,16 +232,6 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
             0
         };
 
-        let st_start = c_state.stage_start_sec.load(Ordering::Relaxed);
-        let st_dur = c_state.stage_duration_sec.load(Ordering::Relaxed);
-        let stage_remain_sec = if is_tx && st_dur > 0 {
-            st_dur.saturating_sub(now_sec.saturating_sub(st_start))
-        } else {
-            0
-        };
-
-        let total_stages = c_state.carousel_stations.lock().unwrap().len();
-
         let trigger_source = c_state.trigger_source.lock().unwrap().clone();
         let gpio3_level = unsafe { esp_idf_svc::sys::gpio_get_level(crate::pins::PIN_SYNC_BUTTON) };
         let gpio9_level = unsafe { esp_idf_svc::sys::gpio_get_level(crate::pins::PIN_BOOT_BUTTON) };
@@ -248,14 +242,10 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
             active_station: station as u8,
             station_name: station.station_name(),
             carrier_freq: freq,
-            offset_hours: *c_state.user_offset_hours.lock().unwrap(),
+            offset_hours,
             epoch_sec: now_sec as u64,
             uptime_sec,
             ntp_synced: now_sec > 1_700_000_000,
-            carousel_enabled: c_state.carousel_enabled.load(Ordering::Relaxed),
-            carousel_stage: c_state.carousel_stage_idx.load(Ordering::Relaxed) + 1,
-            carousel_total_stages: total_stages,
-            stage_remain_sec,
             total_remain_sec,
             ip: app.ip_address.clone(),
             wifi_ssid: app.wifi_ssid.clone(),
@@ -282,20 +272,37 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
     let s_patch = Arc::clone(&state);
     server.fn_handler("/api/config", Method::Post, move |mut req| {
         let len = req.content_len().unwrap_or(0) as usize;
+        if len > 4096 {
+            return send_json(req, 400, r#"{"error":"Config payload too large"}"#);
+        }
         let mut buf = vec![0u8; len];
-        let _ = req.read_exact(&mut buf);
+        if let Err(e) = req.read_exact(&mut buf) {
+            let err = format!(r#"{{"error":"Failed to read config: {:?}"}}"#, e);
+            return send_json(req, 400, &err);
+        }
 
         match serde_json::from_slice::<ConfigPatch>(&buf) {
             Ok(patch) => {
                 let mut app = s_patch.lock().unwrap();
-                let old_ntp = app.config.system.ntp_server.clone();
+                let old_cfg = app.config.clone();
                 app.config.apply_patch(patch);
-                let _ = app.storage.save_config(&app.config);
-                apply_wifi_radio_config(&app.config.wifi);
+                app.carrier.sync_config(&app.config);
 
-                if app.config.system.ntp_server != old_ntp {
-                    if let Some(ref sntp) = app.sntp {
-                        sntp.request_sync();
+                if app.config != old_cfg {
+                    let _ = app.storage.save_config(&app.config);
+                    if app.config.wifi != old_cfg.wifi {
+                        apply_wifi_radio_config(&app.config.wifi);
+                    }
+                    log_diagnostic(&format!(
+                        "Config saved: station={}, offset={}h",
+                        app.config.station.station_name(),
+                        app.config.offset_hours
+                    ));
+
+                    if app.config.system.ntp_server != old_cfg.system.ntp_server {
+                        if let Some(ref sntp) = app.sntp {
+                            sntp.request_sync();
+                        }
                     }
                 }
                 send_json(req, 200, r#"{"status":"saved"}"#)
@@ -319,7 +326,28 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
 
     // 6. POST /api/transmit
     let s_tx = Arc::clone(&state);
-    server.fn_handler("/api/transmit", Method::Post, move |req| {
+    server.fn_handler("/api/transmit", Method::Post, move |mut req| {
+        let len = req.content_len().unwrap_or(0) as usize;
+        let tx_req = if len > 0 {
+            if len > 1024 {
+                return send_json(req, 400, r#"{"error":"Transmit payload too large"}"#);
+            }
+            let mut buf = vec![0u8; len];
+            if let Err(e) = req.read_exact(&mut buf) {
+                let err = format!(r#"{{"error":"Failed to read transmit payload: {:?}"}}"#, e);
+                return send_json(req, 400, &err);
+            }
+            match serde_json::from_slice::<TransmitRequest>(&buf) {
+                Ok(parsed) => Some(parsed),
+                Err(e) => {
+                    let err = format!(r#"{{"error":"Invalid transmit payload: {}"}}"#, e);
+                    return send_json(req, 400, &err);
+                }
+            }
+        } else {
+            None
+        };
+
         let app = s_tx.lock().unwrap();
         if let Some(ref sntp) = app.sntp {
             if !sntp.is_synced() {
@@ -327,9 +355,12 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
                 let _ = sntp.sync(std::time::Duration::from_secs(3));
             }
         }
-        let mut cur_cfg = app.config.clone();
-        cur_cfg.carousel_enabled = false;
+        let cur_cfg = app.config.for_manual_broadcast(tx_req.as_ref());
         app.carrier.start(&cur_cfg, Some(15 * 60), "web");
+        log_diagnostic(&format!(
+            "Web manual broadcast started: {} (15m)",
+            cur_cfg.station.station_name()
+        ));
         send_json(req, 200, r#"{"status":"transmitting"}"#)
     })?;
 
@@ -338,6 +369,7 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
     server.fn_handler("/api/stop", Method::Post, move |req| {
         let app = s_stop.lock().unwrap();
         app.carrier.stop(app.config.wifi.modem_sleep);
+        app.carrier.sync_config(&app.config);
         send_json(req, 200, r#"{"status":"stopped"}"#)
     })?;
 

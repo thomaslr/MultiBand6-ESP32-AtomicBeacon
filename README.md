@@ -399,7 +399,7 @@ On first boot, the ESP32-C3 has no saved Wi-Fi credentials in NVS, so it automat
    **[http://192.168.4.1](http://192.168.4.1)**
 3. **Configure Wi-Fi & Station:**
    * Scan and pick your home 2.4 GHz Wi-Fi network, enter the password.
-   * Choose your default atomic radio station (e.g. **WWVB**, **DCF77**, **MSF**, **BPC**, **JJY**) or select **Carousel Mode**.
+   * Choose your default atomic radio station (e.g. **WWVB**, **DCF77**, **MSF**, **BPC**, **JJY**).
    * Click **Save & Connect**.
 4. **Access Web Dashboard:** The device will reboot and join your local network. Open:
    **[http://timestation.local](http://timestation.local)** *(or check your router DHCP table for its IP address)*.
@@ -497,11 +497,7 @@ Modern routers and mesh nodes (e.g. TP-Link Deco, ASUS AiMesh) frequently reject
 The ESP32-C3 hosts an embedded single-page responsive web dashboard (`http://timestation.local`):
 
 ### 1. Broadcast Control Tab
-* **Single Station Mode:** Continuous broadcast on BPC, WWVB, MSF, DCF77, JJY40, or JJY60.
-* **Carousel Mode ("World Tour"):** Rotates through selected stations (e.g. BPC $\rightarrow$ WWVB $\rightarrow$ JJY60):
-  * Configurable duration per station (e.g. 15 minutes per station $\times$ 3 stations = 45-minute nightly window).
-  * **Clean Minute Boundary Handoff:** The ESP32-C3 hardware LEDC timer retunes carrier frequency dynamically on the fly at the exact `:00` second mark, ensuring no watch receiver encounters truncated minute frames.
-  * Live dashboard displays active carousel stage and real-time countdown timers.
+* **Station Selection:** Continuous broadcast on BPC, WWVB, MSF, DCF77, JJY40, or JJY60.
 * **Live Clocks:** Displays live synchronized UTC atomic time and local station time.
 * **Daily Schedule:** Configurable start time (e.g. `02:00 AM`) and duration.
 

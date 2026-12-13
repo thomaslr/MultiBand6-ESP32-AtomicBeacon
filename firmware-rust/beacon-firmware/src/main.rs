@@ -28,11 +28,46 @@ mod web;
 mod wifi;
 
 use carrier::CarrierManager;
-use led::StatusLed;
+use led::{StatusLed, WifiLedMode};
 use ota::mark_running_app_valid;
 use storage::NvsConfigStorage;
 use web::{create_setup_server, create_web_server, AppState};
 use wifi::{start_wifi, WifiState};
+
+const AP_HOLD_DURATION_MS: u32 = 5_000;
+const SHORT_PRESS_MAX_MS: u32 = 1_500;
+
+/// Wait until both physical buttons (SW1 GPIO 3 and BOOT GPIO 9) are released continuously.
+/// Critical on ESP32-C3: GPIO 9 is a ROM strapping pin, so calling esp_restart() while LOW
+/// would boot into USB Download Mode instead of firmware.
+fn wait_for_buttons_released() {
+    let mut consecutive_high: u8 = 0;
+    while consecutive_high < 5 {
+        let lvl3 = unsafe { esp_idf_svc::sys::gpio_get_level(pins::PIN_SYNC_BUTTON) };
+        let lvl9 = unsafe { esp_idf_svc::sys::gpio_get_level(pins::PIN_BOOT_BUTTON) };
+        if lvl3 == 1 && lvl9 == 1 {
+            consecutive_high += 1;
+        } else {
+            consecutive_high = 0;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Detect whether the non-strapping external sync button (SW1 on GPIO 3) is held at cold boot.
+fn check_sw1_boot_ap(status_led: &StatusLed) -> bool {
+    for _ in 0..5 {
+        if unsafe { esp_idf_svc::sys::gpio_get_level(pins::PIN_SYNC_BUTTON) } != 0 {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    warn!("[Boot] External sync button (GPIO 3) held at boot — forcing AP Setup Mode.");
+    status_led.set_solid_on();
+    wait_for_buttons_released();
+    status_led.reset_to_standby();
+    true
+}
 
 fn main() -> anyhow::Result<()> {
     // Bind esp-idf-svc logger
@@ -94,6 +129,9 @@ fn main() -> anyhow::Result<()> {
 
     // 5. Wi-Fi Startup (Station or SoftAP Provisioning Mode)
     let has_saved_wifi = saved_creds.is_some();
+    let force_ap_flag = storage.take_force_ap();
+    let sw1_boot_ap = check_sw1_boot_ap(&status_led);
+    let force_ap = force_ap_flag || sw1_boot_ap;
     let wifi_state = start_wifi(
         peripherals.modem,
         sys_loop,
@@ -101,6 +139,8 @@ fn main() -> anyhow::Result<()> {
         saved_creds,
         &config.system.hostname,
         &config.wifi,
+        force_ap,
+        &status_led,
     )
     .map_err(|e| anyhow::anyhow!("Wi-Fi startup error: {:?}", e))?;
 
@@ -170,6 +210,7 @@ fn main() -> anyhow::Result<()> {
             let mut btn_stable_pressed = false;
             let mut btn_consecutive_low: u8 = 0;
             let mut btn_consecutive_high: u8 = 0;
+            let mut btn_press_start_ms: u32 = 0;
             let mut last_button_action_ms = 0u32;
             let mut last_schedule_day = -1i32;
             let mut last_presync_day = -1i32;
@@ -239,7 +280,12 @@ fn main() -> anyhow::Result<()> {
                 }
 
                 // Update LED status (10s heartbeat when Wi-Fi connected, 2s pulse when Wi-Fi lost, breathing when transmitting)
-                status_led.update(is_tx, wifi_connected, now_ms);
+                let led_mode = if wifi_connected {
+                    WifiLedMode::Connected
+                } else {
+                    WifiLedMode::Disconnected
+                };
+                status_led.update(is_tx, led_mode, now_ms);
 
                 // Background SNTP retry if boot sync failed or hasn't settled yet (every 15s)
                 if !is_synced && !is_tx && now_ms.saturating_sub(last_bg_retry_ms) >= 15_000 {
@@ -264,11 +310,12 @@ fn main() -> anyhow::Result<()> {
                     if tx_dur > 0 && (now_sec.saturating_sub(tx_start)) >= tx_dur {
                         info!("[Main] Scheduled/test broadcast window complete.");
                         web::log_diagnostic("Broadcast window completed. Entering standby.");
-                        let ms_enabled = app_state
+                        let cfg_snapshot = app_state
                             .lock()
-                            .map(|a| a.config.wifi.modem_sleep)
-                            .unwrap_or(config.wifi.modem_sleep);
-                        carrier.stop(ms_enabled);
+                            .map(|a| a.config.clone())
+                            .unwrap_or_else(|_| config.clone());
+                        carrier.stop(cfg_snapshot.wifi.modem_sleep);
+                        carrier.sync_config(&cfg_snapshot);
                     }
                 }
 
@@ -368,22 +415,48 @@ fn main() -> anyhow::Result<()> {
                     btn_consecutive_low = 0;
                 }
 
-                // Rising edge of debounced button press (~20ms steady LOW)
+                // Debounced press edge (~20ms steady LOW)
                 if btn_consecutive_low >= 2 && !btn_stable_pressed {
                     btn_stable_pressed = true;
+                    btn_press_start_ms = now_ms;
+                } else if btn_stable_pressed {
+                    // Long press (5s hold): set one-shot NVS flag and reboot into AP Setup Mode
+                    if now_ms.saturating_sub(btn_press_start_ms) >= AP_HOLD_DURATION_MS {
+                        warn!("[Button] Physical button held for 5s: Entering AP Setup Mode...");
+                        web::log_diagnostic("Physical button held 5s: Rebooting into AP Setup Mode.");
+                        if is_tx {
+                            carrier.stop(false);
+                        }
+                        status_led.set_solid_on();
+                        if let Ok(app) = app_state.lock() {
+                            let _ = app.storage.set_force_ap(true);
+                        }
+                        wait_for_buttons_released();
+                        std::thread::sleep(Duration::from_millis(100));
+                        unsafe { esp_idf_svc::sys::esp_restart(); }
+                    }
+                }
 
-                    // Enforce 500ms cooldown between successive button actions to prevent bounce flutter
-                    if now_ms.saturating_sub(last_button_action_ms) >= 500 {
+                if btn_consecutive_high >= 2 && btn_stable_pressed {
+                    // Debounced release (~20ms steady HIGH)
+                    btn_stable_pressed = false;
+                    let hold_ms = now_ms.saturating_sub(btn_press_start_ms);
+
+                    // Short press (<1.5s): toggle manual 15m broadcast, with 500ms cooldown
+                    if hold_ms < SHORT_PRESS_MAX_MS
+                        && now_ms.saturating_sub(last_button_action_ms) >= 500
+                    {
                         last_button_action_ms = now_ms;
                         if is_tx {
                             info!("[Button] Physical sync button pressed: Stopping transmission.");
                             web::log_diagnostic("Physical sync button pressed: Stopping broadcast.");
                             status_led.trigger_button_stop(now_ms);
-                            let ms_enabled = app_state
+                            let cfg_snapshot = app_state
                                 .lock()
-                                .map(|a| a.config.wifi.modem_sleep)
-                                .unwrap_or(config.wifi.modem_sleep);
-                            carrier.stop(ms_enabled);
+                                .map(|a| a.config.clone())
+                                .unwrap_or_else(|_| config.clone());
+                            carrier.stop(cfg_snapshot.wifi.modem_sleep);
+                            carrier.sync_config(&cfg_snapshot);
                         } else {
                             info!("[Button] Physical sync button pressed: Starting transmission for 15 mins.");
                             web::log_diagnostic("Physical sync button pressed: Starting 15m broadcast.");
@@ -396,9 +469,7 @@ fn main() -> anyhow::Result<()> {
                             let now_sec_check = unsafe { esp_idf_svc::sys::time(core::ptr::null_mut()) as u32 };
                             if now_sec_check > 1_700_000_000 {
                                 status_led.trigger_button_start(now_ms);
-                                // Physical button always broadcasts as the current radio station for 15 minutes
-                                let mut cur_cfg = app_state.lock().map(|a| a.config.clone()).unwrap_or_else(|_| config.clone());
-                                cur_cfg.carousel_enabled = false;
+                                let cur_cfg = app_state.lock().map(|a| a.config.clone()).unwrap_or_else(|_| config.clone());
                                 carrier.start(&cur_cfg, Some(15 * 60), "button");
                             } else {
                                 warn!("[Button] Physical sync button pressed, but RTC clock not synchronized to NTP!");
@@ -407,16 +478,13 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                     }
-                } else if btn_consecutive_high >= 2 && btn_stable_pressed {
-                    // Debounced release (~20ms steady HIGH)
-                    btn_stable_pressed = false;
                 }
 
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        WifiState::ProvisioningMode { ap_ssid, scanned_ssids, wifi_handle } => {
-            warn!("[Main] Running in SoftAP Provisioning Mode: '{}'", ap_ssid);
+        WifiState::ProvisioningMode { ap_ssid, scanned_ssids, wifi_handle, forced_by_button } => {
+            warn!("[Main] Running in SoftAP Provisioning Mode: '{}' (forced_by_button={})", ap_ssid, forced_by_button);
             let shared_storage = Arc::new(Mutex::new(storage));
             let shared_scanned = Arc::new(Mutex::new(scanned_ssids));
 
@@ -424,11 +492,12 @@ fn main() -> anyhow::Result<()> {
             core::mem::forget(wifi_handle);
             core::mem::forget(_server);
 
-            // 5-minute self-healing recovery timer if saved credentials exist
+            // Recovery timer if saved credentials exist (15m when manually forced, 5m on automatic fallback)
             let start_time = std::time::Instant::now();
             let mut btn_stable_pressed = false;
             let mut btn_consecutive_low: u8 = 0;
             let mut btn_consecutive_high: u8 = 0;
+            let mut btn_press_start_ms: u32 = 0;
             let mut last_button_action_ms = 0u32;
             let mut last_raw_low = false;
 
@@ -438,8 +507,8 @@ fn main() -> anyhow::Result<()> {
                 let now_sec = unsafe { esp_idf_svc::sys::time(core::ptr::null_mut()) as u32 };
                 let is_synced = now_sec > 1_700_000_000;
 
-                // In SoftAP Provisioning Mode, router Wi-Fi is not connected (2s pulse in standby)
-                status_led.update(is_tx, false, now_ms);
+                // In SoftAP Provisioning Mode, flash steady 50/50 beacon blink (400ms ON / 400ms OFF)
+                status_led.update(is_tx, WifiLedMode::ApSetup, now_ms);
 
                 // Check transmission duration timeout
                 if is_tx {
@@ -471,7 +540,26 @@ fn main() -> anyhow::Result<()> {
 
                 if btn_consecutive_low >= 2 && !btn_stable_pressed {
                     btn_stable_pressed = true;
-                    if now_ms.saturating_sub(last_button_action_ms) >= 500 {
+                    btn_press_start_ms = now_ms;
+                } else if btn_stable_pressed {
+                    if has_saved_wifi && now_ms.saturating_sub(btn_press_start_ms) >= AP_HOLD_DURATION_MS {
+                        warn!("[Button] Physical button held for 5s in AP mode: Rebooting to reconnect to saved Wi-Fi...");
+                        if is_tx {
+                            carrier.stop(false);
+                        }
+                        status_led.set_solid_on();
+                        wait_for_buttons_released();
+                        std::thread::sleep(Duration::from_millis(100));
+                        unsafe { esp_idf_svc::sys::esp_restart(); }
+                    }
+                }
+
+                if btn_consecutive_high >= 2 && btn_stable_pressed {
+                    btn_stable_pressed = false;
+                    let hold_ms = now_ms.saturating_sub(btn_press_start_ms);
+                    if hold_ms < SHORT_PRESS_MAX_MS
+                        && now_ms.saturating_sub(last_button_action_ms) >= 500
+                    {
                         last_button_action_ms = now_ms;
                         if is_tx {
                             info!("[Button] Sync button pressed: Stopping transmission.");
@@ -480,20 +568,20 @@ fn main() -> anyhow::Result<()> {
                         } else if is_synced {
                             info!("[Button] Sync button pressed in SoftAP: Starting transmission for 15 mins.");
                             status_led.trigger_button_start(now_ms);
-                            let mut cur_cfg = config.clone();
-                            cur_cfg.carousel_enabled = false;
-                            carrier.start(&cur_cfg, Some(15 * 60), "button");
+                            carrier.start(&config, Some(15 * 60), "button");
                         } else {
                             warn!("[Button] Sync button pressed, but RTC clock is not yet synchronized (Wi-Fi setup required).");
                             status_led.trigger_button_error(now_ms);
                         }
                     }
-                } else if btn_consecutive_high >= 2 && btn_stable_pressed {
-                    btn_stable_pressed = false;
                 }
 
-                if has_saved_wifi && start_time.elapsed() >= Duration::from_secs(300) {
-                    warn!("[Main] 5 minutes elapsed in SoftAP with saved credentials. Rebooting to reconnect...");
+                let recovery_timeout_secs = if forced_by_button { 900 } else { 300 };
+                if has_saved_wifi && start_time.elapsed() >= Duration::from_secs(recovery_timeout_secs) {
+                    warn!(
+                        "[Main] {} minutes elapsed in SoftAP with saved credentials. Rebooting to reconnect...",
+                        recovery_timeout_secs / 60
+                    );
                     unsafe { esp_idf_svc::sys::esp_restart(); }
                 }
 

@@ -109,7 +109,6 @@ When first powered on, the beacon creates its own Wi-Fi hotspot:
      * **MSF** — United Kingdom (60 kHz)
      * **JJY40 / JJY60** — Japan (Fukushima / Kyushu)
      * **BPC** — China & East Asia (68.5 kHz)
-     * **Carousel Mode** — Rotates between selected stations automatically!
    * Click **Save & Connect**.
 4. The ESP32 will reboot and connect to your home Wi-Fi.
 
@@ -125,7 +124,7 @@ $$\mathbf{http://timestation.local}$$
 
 You will see the live status dashboard:
 * **Current Atomic Time:** Disciplined by Stratum-1 NTP.
-* **Active Station & Carousel:** Live frequency, modulation bitstream, and countdown.
+* **Active Station:** Live frequency, modulation bitstream, and countdown.
 * **Nightly Auto-Broadcast:** Pre-configured for nighttime calibration (default 12:55 AM for 80 min) while you sleep.
 
 ### 📱 Install as an App (PWA)

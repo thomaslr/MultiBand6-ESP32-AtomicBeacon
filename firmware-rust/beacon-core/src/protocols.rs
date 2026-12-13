@@ -387,7 +387,7 @@ fn xmit_msf(dt: TsigDateTime, dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX_
     let mut bits = [0u8; 60];
     bits[0] = TSIG_WAVEFORM_SYNC_MARKER;
 
-    let mut dut1 = (dut1_ms / 100) as i8;
+    let mut dut1 = (dut1_ms / 100).clamp(-8, 8) as i8;
     let lt0 = if dut1 < 0 { 8 } else { 0 };
     if dut1 < 0 {
         dut1 = -dut1;
@@ -476,6 +476,28 @@ fn xmit_msf(dt: TsigDateTime, dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX_
 
     let mut j = 0usize;
     for i in 0..bits.len() {
+        if (1..=16).contains(&i) && bits[i] != 0 {
+            // Per NPL MSF60 spec, seconds 1..=16 encode DUT1 in Bit B (200-300 ms)
+            // while Bit A remains 0 (100-200 ms carrier ON).
+            for _ in 0..2 {
+                set_bit(xmit_level, j, false);
+                j += 1;
+            }
+            for _ in 0..2 {
+                set_bit(xmit_level, j, true);
+                j += 1;
+            }
+            for _ in 0..2 {
+                set_bit(xmit_level, j, false);
+                j += 1;
+            }
+            for _ in 0..(TSIG_TICKS_PER_SEC - 6) {
+                set_bit(xmit_level, j, true);
+                j += 1;
+            }
+            continue;
+        }
+
         let mut dsec_lo = if bits[i] == TSIG_WAVEFORM_SYNC_MARKER {
             5
         } else {
@@ -548,7 +570,7 @@ fn xmit_wwvb(dt: TsigDateTime, dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX
     bits[32] = (doy >> 1) & 1;
     bits[33] = doy & 1;
 
-    let mut dut1 = (dut1_ms / 100) as i8;
+    let mut dut1 = (dut1_ms / 100).clamp(-8, 8) as i8;
     bits[36] = if dut1 >= 0 { 1 } else { 0 };
     bits[37] = if dut1 < 0 { 1 } else { 0 };
     bits[38] = if dut1 >= 0 { 1 } else { 0 };

@@ -8,6 +8,8 @@
 //! Patterns:
 //! - Standby (Wi-Fi Connected): 10.0s cardiac "thump-thump" double-pulse heartbeat (100ms ON, 120ms OFF, 100ms ON at 50% brightness every 10 seconds; frozen HIGH otherwise)
 //! - Standby (Wi-Fi Lost / Disconnected): 2.0s link-loss indicator (single 120ms pulse at 50% brightness every 2 seconds)
+//! - Standby (AP Setup Mode): Steady 50/50 beacon blink (400ms ON / 400ms OFF at 50% brightness)
+//! - Hold Confirmation (SolidOn): Crisp solid LED ON while waiting for button release before AP mode reboot/transition
 //! - Button Start ACK: 3 rapid crisp blips (100ms ON / 100ms OFF x 3 = 600ms) then transitions to Breathing
 //! - Button Stop ACK: 2 deliberate blinks (200ms ON / 150ms OFF x 2 = 700ms) then Standby
 //! - Button Error ACK: 5 fast strobes (50ms ON / 50ms OFF x 5 = 500ms) then Standby
@@ -29,12 +31,21 @@ const LED_ACK_BRIGHTNESS: u32 = 180;         // Crisp, unmistakable brightness f
 const LED_HALF_BRIGHTNESS: u32 = 128;        // 50% brightness (128 / 256) for Wi-Fi heartbeat & link-lost pulses
 const LED_WIFI_CONNECTED_PERIOD_MS: u32 = 10_000; // Heartbeat every 10 seconds when Wi-Fi is connected
 const LED_WIFI_LOST_PERIOD_MS: u32 = 2_000;       // Single pulse every 2 seconds when Wi-Fi is lost
+const LED_AP_SETUP_PERIOD_MS: u32 = 800;          // Steady 50/50 beacon blink: 400ms ON / 400ms OFF in SoftAP Setup Mode
 const LED_PULSE_DURATION_MS: u32 = 120;           // Crisp 120ms pulse width
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WifiLedMode {
+    Connected,
+    Disconnected,
+    ApSetup,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LedPattern {
     Standby,
     Breathing,
+    SolidOn,
     ButtonStartAck(u32), // start_ms
     ButtonStopAck(u32),  // start_ms
     ButtonErrorAck(u32), // start_ms
@@ -100,8 +111,30 @@ impl StatusLed {
         }
     }
 
+    /// Holds the LED solid ON as confirmation feedback (e.g., 5s button hold recognized).
+    pub fn set_solid_on(&self) {
+        if let Ok(mut pat) = self.pattern.lock() {
+            *pat = LedPattern::SolidOn;
+        }
+        unsafe {
+            let duty = 256u32.saturating_sub(LED_ACK_BRIGHTNESS);
+            ledc_set_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_1, duty);
+            ledc_update_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_1);
+        }
+    }
+
+    /// Returns the LED immediately to Standby (off until next Standby pulse).
+    pub fn reset_to_standby(&self) {
+        if let Ok(mut pat) = self.pattern.lock() {
+            *pat = LedPattern::Standby;
+        }
+        unsafe {
+            ledc_stop(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_1, 1);
+        }
+    }
+
     /// Updates status LED output based on active pattern, transmission status, and Wi-Fi link status.
-    pub fn update(&self, is_transmitting: bool, wifi_connected: bool, now_ms: u32) {
+    pub fn update(&self, is_transmitting: bool, wifi_mode: WifiLedMode, now_ms: u32) {
         let mut pat = match self.pattern.lock() {
             Ok(p) => *p,
             Err(_) => return,
@@ -182,12 +215,20 @@ impl StatusLed {
                         // Standby status indicators (50% brightness = 128/256):
                         // - Wi-Fi connected: "thump-thump" double pulse every 10s (0..100ms ON, 100..220ms OFF, 220..320ms ON)
                         // - Wi-Fi lost: single pulse every 2s (0..120ms ON)
-                        let is_pulse_on = if wifi_connected {
-                            let phase_ms = now_ms % LED_WIFI_CONNECTED_PERIOD_MS;
-                            matches!(phase_ms, 0..=99 | 220..=319)
-                        } else {
-                            let phase_ms = now_ms % LED_WIFI_LOST_PERIOD_MS;
-                            phase_ms < LED_PULSE_DURATION_MS
+                        // - AP setup mode: steady 50/50 beacon blink (400ms ON / 400ms OFF)
+                        let is_pulse_on = match wifi_mode {
+                            WifiLedMode::Connected => {
+                                let phase_ms = now_ms % LED_WIFI_CONNECTED_PERIOD_MS;
+                                matches!(phase_ms, 0..=99 | 220..=319)
+                            }
+                            WifiLedMode::Disconnected => {
+                                let phase_ms = now_ms % LED_WIFI_LOST_PERIOD_MS;
+                                phase_ms < LED_PULSE_DURATION_MS
+                            }
+                            WifiLedMode::ApSetup => {
+                                let phase_ms = now_ms % LED_AP_SETUP_PERIOD_MS;
+                                phase_ms < (LED_AP_SETUP_PERIOD_MS / 2)
+                            }
                         };
 
                         if is_pulse_on {
@@ -200,6 +241,7 @@ impl StatusLed {
                         return;
                     }
                 }
+                LedPattern::SolidOn => return,
                 LedPattern::Breathing => {}
             }
 

@@ -9,17 +9,20 @@ use std::sync::{Arc, Mutex};
 
 use beacon_core::config::AppConfig;
 use beacon_core::protocols::{
-    generate_frame, get_tick_level, TimeStation, ALL_STATIONS, TIMEPROTO_MAX_LEVEL_BYTES,
-    TOTAL_FRAME_TICKS,
+    generate_frame, get_tick_level, TimeStation, TIMEPROTO_MAX_LEVEL_BYTES, TOTAL_FRAME_TICKS,
 };
 use esp_idf_svc::sys::{
     esp_timer_create, esp_timer_create_args_t, esp_timer_handle_t, esp_timer_start_periodic,
     esp_timer_stop, ledc_channel_config, ledc_channel_config_t, ledc_channel_t_LEDC_CHANNEL_0,
-    ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_set_duty, ledc_timer_bit_t_LEDC_TIMER_8_BIT,
-    ledc_timer_config, ledc_timer_config_t, ledc_timer_t_LEDC_TIMER_0, ledc_update_duty,
+    ledc_get_freq, ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_set_duty,
+    ledc_timer_bit_t_LEDC_TIMER_1_BIT, ledc_timer_config, ledc_timer_config_t,
+    ledc_timer_t_LEDC_TIMER_0, ledc_update_duty,
 };
 use log::info;
 use crate::pins::PIN_ANTENNA;
+
+const CARRIER_DUTY_ON: u32 = 1; // 50% duty cycle at 1-bit resolution (1 / 2)
+const CARRIER_DUTY_OFF: u32 = 0; // 0% duty cycle (carrier OFF)
 
 pub struct CarrierState {
     pub is_transmitting: AtomicBool,
@@ -31,13 +34,6 @@ pub struct CarrierState {
     pub transmit_duration_sec: AtomicU32,
     pub user_offset_hours: Mutex<i32>,
     pub trigger_source: Mutex<String>,
-
-    // Carousel state
-    pub carousel_enabled: AtomicBool,
-    pub carousel_stations: Mutex<Vec<TimeStation>>,
-    pub carousel_stage_idx: AtomicUsize,
-    pub stage_start_sec: AtomicU32,
-    pub stage_duration_sec: AtomicU32,
 }
 
 static mut GLOBAL_STATE: Option<Arc<CarrierState>> = None;
@@ -54,27 +50,6 @@ unsafe extern "C" fn on_tick_timer_callback(_arg: *mut core::ffi::c_void) {
         // Frame boundary check (at 1200 ticks = 60s)
         if idx >= TOTAL_FRAME_TICKS {
             let now_sec = unsafe { esp_idf_svc::sys::time(core::ptr::null_mut()) as u32 };
-
-            // Carousel stage handoff check
-            if state.carousel_enabled.load(Ordering::Relaxed) {
-                let stage_start = state.stage_start_sec.load(Ordering::Relaxed);
-                let stage_dur = state.stage_duration_sec.load(Ordering::Relaxed);
-                if (now_sec.saturating_sub(stage_start)) >= stage_dur {
-                    let stations = state.carousel_stations.lock().unwrap();
-                    let current_stage = state.carousel_stage_idx.load(Ordering::Relaxed);
-                    if current_stage + 1 < stations.len() {
-                        let next_stage = current_stage + 1;
-                        state.carousel_stage_idx.store(next_stage, Ordering::Relaxed);
-                        state.stage_start_sec.store(now_sec, Ordering::Relaxed);
-
-                        let next_st = stations[next_stage];
-                        *state.active_station.lock().unwrap() = next_st;
-                        let freq = next_st.carrier_freq_hz();
-                        state.carrier_freq_hz.store(freq, Ordering::Relaxed);
-                        setup_ledc_pwm(freq);
-                    }
-                }
-            }
 
             // Regenerate frame for upcoming minute epoch (robust against +/- 1s boundary jitter)
             let station = *state.active_station.lock().unwrap();
@@ -95,10 +70,10 @@ unsafe extern "C" fn on_tick_timer_callback(_arg: *mut core::ffi::c_void) {
         state.current_tick_idx.store(idx + 1, Ordering::Relaxed);
 
         if tick_val {
-            ledc_set_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0, 128); // 50% duty
+            ledc_set_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0, CARRIER_DUTY_ON);
             ledc_update_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0);
         } else {
-            ledc_set_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0, 0);   // 0% duty
+            ledc_set_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0, CARRIER_DUTY_OFF);
             ledc_update_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0);
         }
     }
@@ -108,13 +83,15 @@ fn setup_ledc_pwm(freq_hz: u32) {
     unsafe {
         let timer_cfg = ledc_timer_config_t {
             speed_mode: ledc_mode_t_LEDC_LOW_SPEED_MODE,
-            duty_resolution: ledc_timer_bit_t_LEDC_TIMER_8_BIT,
+            duty_resolution: ledc_timer_bit_t_LEDC_TIMER_1_BIT,
             timer_num: ledc_timer_t_LEDC_TIMER_0,
             freq_hz,
             clk_cfg: 0,
             deconfigure: false,
         };
         ledc_timer_config(&timer_cfg);
+        let actual_freq = ledc_get_freq(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_timer_t_LEDC_TIMER_0);
+        info!("[Carrier] LEDC configured: target {} Hz, actual {} Hz (1-bit)", freq_hz, actual_freq);
 
         let ch_cfg = ledc_channel_config_t {
             gpio_num: PIN_ANTENNA,
@@ -122,7 +99,7 @@ fn setup_ledc_pwm(freq_hz: u32) {
             channel: ledc_channel_t_LEDC_CHANNEL_0,
             intr_type: 0,
             timer_sel: ledc_timer_t_LEDC_TIMER_0,
-            duty: 0, // Carrier OFF initially
+            duty: CARRIER_DUTY_OFF, // Carrier OFF initially
             hpoint: 0,
             sleep_mode: 0,
             flags: Default::default(),
@@ -147,11 +124,6 @@ impl CarrierManager {
             transmit_duration_sec: AtomicU32::new(0),
             user_offset_hours: Mutex::new(config.offset_hours),
             trigger_source: Mutex::new("standby".to_string()),
-            carousel_enabled: AtomicBool::new(config.carousel_enabled),
-            carousel_stations: Mutex::new(Self::build_station_list(config.carousel_mask, config.station)),
-            carousel_stage_idx: AtomicUsize::new(0),
-            stage_start_sec: AtomicU32::new(0),
-            stage_duration_sec: AtomicU32::new(config.carousel_duration_min * 60),
         });
 
         unsafe {
@@ -171,19 +143,6 @@ impl CarrierManager {
         CarrierManager { state }
     }
 
-    pub fn build_station_list(mask: u8, fallback: TimeStation) -> Vec<TimeStation> {
-        let mut list = Vec::new();
-        for (i, &st) in ALL_STATIONS.iter().enumerate() {
-            if (mask & (1 << i)) != 0 {
-                list.push(st);
-            }
-        }
-        if list.is_empty() {
-            list.push(fallback);
-        }
-        list
-    }
-
     pub fn start(&self, config: &AppConfig, duration_sec: Option<u32>, source: &str) {
         if self.state.is_transmitting.load(Ordering::Relaxed) {
             return;
@@ -196,32 +155,12 @@ impl CarrierManager {
             esp_idf_svc::sys::esp_wifi_set_ps(esp_idf_svc::sys::wifi_ps_type_t_WIFI_PS_NONE);
         }
 
-        let now_sec = unsafe { esp_idf_svc::sys::time(core::ptr::null_mut()) as u32 };
-        let is_carousel = config.carousel_enabled;
+        let station = config.station;
+        let total_duration = duration_sec.unwrap_or(config.broadcast_duration_min * 60);
 
-        let (first_station, total_duration, stage_dur) = if is_carousel {
-            let stations = Self::build_station_list(config.carousel_mask, config.station);
-            let s_dur = config.carousel_duration_min * 60;
-            let tot_dur = duration_sec.unwrap_or(stations.len() as u32 * s_dur);
-            let first = stations[0];
-            *self.state.carousel_stations.lock().unwrap() = stations;
-            self.state.carousel_stage_idx.store(0, Ordering::Relaxed);
-            self.state.stage_start_sec.store(now_sec, Ordering::Relaxed);
-            self.state.stage_duration_sec.store(s_dur, Ordering::Relaxed);
-            self.state.carousel_enabled.store(true, Ordering::Relaxed);
-            (first, tot_dur, s_dur)
-        } else {
-            let tot_dur = duration_sec.unwrap_or(config.broadcast_duration_min * 60);
-            self.state.carousel_enabled.store(false, Ordering::Relaxed);
-            self.state.carousel_stage_idx.store(0, Ordering::Relaxed);
-            self.state.stage_start_sec.store(now_sec, Ordering::Relaxed);
-            self.state.stage_duration_sec.store(tot_dur, Ordering::Relaxed);
-            (config.station, tot_dur, tot_dur)
-        };
-
-        *self.state.active_station.lock().unwrap() = first_station;
+        *self.state.active_station.lock().unwrap() = station;
         *self.state.user_offset_hours.lock().unwrap() = config.offset_hours;
-        let freq = first_station.carrier_freq_hz();
+        let freq = station.carrier_freq_hz();
         self.state.carrier_freq_hz.store(freq, Ordering::Relaxed);
         setup_ledc_pwm(freq);
 
@@ -247,7 +186,7 @@ impl CarrierManager {
 
         // Base the initial frame on the start of the current minute
         let minute_start_sec = (clk_sec - (clk_sec % 60)) as u64;
-        let (frame, _) = generate_frame(first_station, minute_start_sec, config.offset_hours * 3600, 0);
+        let (frame, _) = generate_frame(station, minute_start_sec, config.offset_hours * 3600, 0);
         let initial_tick_val = get_tick_level(&frame, now_tick_idx);
         *self.state.tick_buffer.lock().unwrap() = frame;
         self.state.transmit_start_sec.store(clk_sec, Ordering::Relaxed);
@@ -258,7 +197,7 @@ impl CarrierManager {
         self.state.is_transmitting.store(true, Ordering::SeqCst);
 
         unsafe {
-            let duty = if initial_tick_val { 128 } else { 0 };
+            let duty = if initial_tick_val { CARRIER_DUTY_ON } else { CARRIER_DUTY_OFF };
             ledc_set_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0, duty);
             ledc_update_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0);
 
@@ -267,8 +206,8 @@ impl CarrierManager {
             }
         }
         info!(
-            "[Carrier] Broadcast started for {} ({} Hz, total {}s, stage {}s)",
-            first_station.station_name(), freq, total_duration, stage_dur
+            "[Carrier] Broadcast started for {} ({} Hz, total {}s)",
+            station.station_name(), freq, total_duration
         );
     }
 
@@ -284,7 +223,7 @@ impl CarrierManager {
                 esp_timer_stop(TIMER_HANDLE);
             }
             // Shut off carrier completely
-            ledc_set_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0, 0);
+            ledc_set_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0, CARRIER_DUTY_OFF);
             ledc_update_duty(ledc_mode_t_LEDC_LOW_SPEED_MODE, ledc_channel_t_LEDC_CHANNEL_0);
 
             // Apply configured Wi-Fi power saving mode when returning to standby
@@ -296,5 +235,16 @@ impl CarrierManager {
             esp_idf_svc::sys::esp_wifi_set_ps(ps);
         }
         info!("[Carrier] Broadcast stopped. Carrier OFF.");
+    }
+
+    /// Synchronize standby carrier metadata with updated configuration.
+    /// No-op while a broadcast is actively transmitting.
+    pub fn sync_config(&self, config: &AppConfig) {
+        if self.state.is_transmitting.load(Ordering::Relaxed) {
+            return;
+        }
+        *self.state.active_station.lock().unwrap() = config.station;
+        self.state.carrier_freq_hz.store(config.station.carrier_freq_hz(), Ordering::Relaxed);
+        *self.state.user_offset_hours.lock().unwrap() = config.offset_hours;
     }
 }

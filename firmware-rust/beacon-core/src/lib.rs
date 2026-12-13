@@ -66,6 +66,83 @@ mod tests {
         assert_eq!(partial.wifi.tx_power, 78);
         assert!(partial.wifi.modem_sleep);
         assert!(partial.wifi.force_20mhz);
+
+        // Verify legacy NVS JSON with removed carousel fields deserializes cleanly
+        let legacy: config::AppConfig = serde_json::from_str(
+            r#"{"station":"Msf","carousel_enabled":true,"carousel_mask":35,"carousel_duration_min":15}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.station, protocols::TimeStation::Msf);
+    }
+
+    #[test]
+    fn test_config_patch_switches_all_stations() {
+        let mut cfg = config::AppConfig::default();
+        assert_eq!(cfg.station, protocols::TimeStation::Bpc);
+
+        let expected = [
+            (0u8, protocols::TimeStation::Bpc),
+            (1, protocols::TimeStation::Wwvb),
+            (2, protocols::TimeStation::Msf),
+            (3, protocols::TimeStation::Dcf77),
+            (4, protocols::TimeStation::Jjy40),
+            (5, protocols::TimeStation::Jjy60),
+        ];
+
+        for (code, st) in expected {
+            cfg.apply_patch(config::ConfigPatch {
+                station: Some(code),
+                ..Default::default()
+            });
+            assert_eq!(cfg.station, st);
+        }
+
+        // Out-of-range station index should be ignored
+        cfg.apply_patch(config::ConfigPatch {
+            station: Some(6),
+            ..Default::default()
+        });
+        assert_eq!(cfg.station, protocols::TimeStation::Jjy60);
+    }
+
+    #[test]
+    fn test_transmit_request_and_manual_broadcast_config() {
+        let empty: config::TransmitRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, config::TransmitRequest::default());
+
+        let station_only: config::TransmitRequest =
+            serde_json::from_str(r#"{"station":1}"#).unwrap();
+        assert_eq!(station_only.station, Some(1));
+        assert_eq!(station_only.offset_hours, None);
+
+        let with_offset: config::TransmitRequest =
+            serde_json::from_str(r#"{"station":1,"offset_hours":-7}"#).unwrap();
+        assert_eq!(with_offset.station, Some(1));
+        assert_eq!(with_offset.offset_hours, Some(-7));
+
+        let mut base = config::AppConfig::default();
+        base.offset_hours = 2;
+
+        // None keeps saved station & offset
+        let no_override = base.for_manual_broadcast(None);
+        assert_eq!(no_override.station, protocols::TimeStation::Bpc);
+        assert_eq!(no_override.offset_hours, 2);
+
+        // Valid overrides apply without mutating base
+        let wwvb = base.for_manual_broadcast(Some(&with_offset));
+        assert_eq!(wwvb.station, protocols::TimeStation::Wwvb);
+        assert_eq!(wwvb.offset_hours, -7);
+        assert_eq!(base.station, protocols::TimeStation::Bpc);
+        assert_eq!(base.offset_hours, 2);
+
+        // Invalid station / out-of-range offset are ignored
+        let invalid = config::TransmitRequest {
+            station: Some(99),
+            offset_hours: Some(25),
+        };
+        let fallback = base.for_manual_broadcast(Some(&invalid));
+        assert_eq!(fallback.station, protocols::TimeStation::Bpc);
+        assert_eq!(fallback.offset_hours, 2);
     }
 }
 
