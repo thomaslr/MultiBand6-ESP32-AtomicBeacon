@@ -5,6 +5,15 @@ All notable changes to the MultiBand 6 ESP32 Atomic Beacon project will be docum
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.23] - 2026-12-13
+
+### Changed
+- Switch RF carrier LEDC timer to 1-bit resolution (`LEDC_TIMER_1_BIT`) for sub-0.12 Hz frequency accuracy across all stations (fixing +15 Hz MSF and +19.4 Hz DCF77 offsets)
+- Fix latent MSF `dut1_ms` Bit-B waveform encoding
+- Auto-save Broadcast Settings on change with debouncing and backend NVS/Wi-Fi write guards
+- Remove Carousel Mode from firmware, web UI, and docs (preserving backward-compatible NVS deserialization)
+- Add 5-second button hold to enter AP Setup Mode with dedicated LED feedback
+
 ## [0.1.22] - 2026-11-16
 
 ### Changed
