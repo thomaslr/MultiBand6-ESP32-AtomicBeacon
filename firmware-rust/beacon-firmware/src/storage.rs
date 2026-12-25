@@ -16,7 +16,7 @@ const WIFI_NAMESPACE: &str = "beacon_wifi";
 const NVS_KEY_SSID: &str = "wifi_ssid";
 const NVS_KEY_PASS: &str = "wifi_pass";
 
-const BUFFER_SIZE: usize = 2048;
+const BUFFER_SIZE: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiCredentials {

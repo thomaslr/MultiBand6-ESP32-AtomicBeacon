@@ -4,12 +4,13 @@
 
 //! RF Carrier Generation & 50ms Pulse Modulator for GPIO 1.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use beacon_core::config::AppConfig;
+use beacon_core::config::{AppConfig, BroadcastSlot};
 use beacon_core::protocols::{
-    generate_frame, get_tick_level, TimeStation, TIMEPROTO_MAX_LEVEL_BYTES, TOTAL_FRAME_TICKS,
+    generate_frame_for_mode, get_tick_level, TimeMode, TimeStation, TIMEPROTO_MAX_LEVEL_BYTES,
+    TOTAL_FRAME_TICKS,
 };
 use esp_idf_svc::sys::{
     esp_timer_create, esp_timer_create_args_t, esp_timer_handle_t, esp_timer_start_periodic,
@@ -24,15 +25,31 @@ use crate::pins::PIN_ANTENNA;
 const CARRIER_DUTY_ON: u32 = 1; // 50% duty cycle at 1-bit resolution (1 / 2)
 const CARRIER_DUTY_OFF: u32 = 0; // 0% duty cycle (carrier OFF)
 
+pub fn format_utc_offset(offset_min: i32) -> String {
+    let sign = if offset_min < 0 { '-' } else { '+' };
+    let abs = offset_min.abs();
+    format!("UTC{}{:02}:{:02}", sign, abs / 60, abs % 60)
+}
+
+pub fn format_time_mode(mode: TimeMode, gmt_offset_min: i32) -> String {
+    match mode {
+        TimeMode::Native => "Native".to_string(),
+        TimeMode::CustomGmt => format!("Custom {}", format_utc_offset(gmt_offset_min)),
+    }
+}
+
 pub struct CarrierState {
     pub is_transmitting: AtomicBool,
+    pub active_slot_id: AtomicU8,
+    pub active_slot_name: Mutex<String>,
     pub active_station: Mutex<TimeStation>,
+    pub active_time_mode: Mutex<TimeMode>,
+    pub active_gmt_offset_min: Mutex<i32>,
     pub carrier_freq_hz: AtomicU32,
     pub tick_buffer: Mutex<[u8; TIMEPROTO_MAX_LEVEL_BYTES]>,
     pub current_tick_idx: AtomicUsize,
     pub transmit_start_sec: AtomicU32,
     pub transmit_duration_sec: AtomicU32,
-    pub user_offset_hours: Mutex<i32>,
     pub trigger_source: Mutex<String>,
 }
 
@@ -53,9 +70,11 @@ unsafe extern "C" fn on_tick_timer_callback(_arg: *mut core::ffi::c_void) {
 
             // Regenerate frame for upcoming minute epoch (robust against +/- 1s boundary jitter)
             let station = *state.active_station.lock().unwrap();
-            let offset_hours = *state.user_offset_hours.lock().unwrap();
+            let time_mode = *state.active_time_mode.lock().unwrap();
+            let gmt_offset_min = *state.active_gmt_offset_min.lock().unwrap();
             let frame_minute_sec = ((now_sec + 1) - ((now_sec + 1) % 60)) as u64;
-            let (new_frame, _) = generate_frame(station, frame_minute_sec, offset_hours * 3600, 0);
+            let (new_frame, _) =
+                generate_frame_for_mode(station, frame_minute_sec, time_mode, gmt_offset_min, 0);
 
             *state.tick_buffer.lock().unwrap() = new_frame;
             idx = 0;
@@ -114,21 +133,25 @@ pub struct CarrierManager {
 
 impl CarrierManager {
     pub fn new(config: &AppConfig) -> Self {
+        let primary = config.primary();
         let state = Arc::new(CarrierState {
             is_transmitting: AtomicBool::new(false),
-            active_station: Mutex::new(config.station),
-            carrier_freq_hz: AtomicU32::new(config.station.carrier_freq_hz()),
+            active_slot_id: AtomicU8::new(primary.id),
+            active_slot_name: Mutex::new(primary.name.clone()),
+            active_station: Mutex::new(primary.station),
+            active_time_mode: Mutex::new(primary.time_mode),
+            active_gmt_offset_min: Mutex::new(primary.gmt_offset_min),
+            carrier_freq_hz: AtomicU32::new(primary.station.carrier_freq_hz()),
             tick_buffer: Mutex::new([0u8; TIMEPROTO_MAX_LEVEL_BYTES]),
             current_tick_idx: AtomicUsize::new(0),
             transmit_start_sec: AtomicU32::new(0),
             transmit_duration_sec: AtomicU32::new(0),
-            user_offset_hours: Mutex::new(config.offset_hours),
             trigger_source: Mutex::new("standby".to_string()),
         });
 
         unsafe {
             GLOBAL_STATE = Some(Arc::clone(&state));
-            setup_ledc_pwm(config.station.carrier_freq_hz());
+            setup_ledc_pwm(primary.station.carrier_freq_hz());
 
             let timer_args = esp_timer_create_args_t {
                 callback: Some(on_tick_timer_callback),
@@ -143,7 +166,7 @@ impl CarrierManager {
         CarrierManager { state }
     }
 
-    pub fn start(&self, config: &AppConfig, duration_sec: Option<u32>, source: &str) {
+    pub fn start_slot(&self, slot: &BroadcastSlot, duration_sec: Option<u32>, source: &str) {
         if self.state.is_transmitting.load(Ordering::Relaxed) {
             return;
         }
@@ -155,11 +178,14 @@ impl CarrierManager {
             esp_idf_svc::sys::esp_wifi_set_ps(esp_idf_svc::sys::wifi_ps_type_t_WIFI_PS_NONE);
         }
 
-        let station = config.station;
-        let total_duration = duration_sec.unwrap_or(config.broadcast_duration_min * 60);
+        let station = slot.station;
+        let total_duration = duration_sec.unwrap_or(slot.broadcast_duration_min * 60);
 
+        self.state.active_slot_id.store(slot.id, Ordering::Relaxed);
+        *self.state.active_slot_name.lock().unwrap() = slot.name.clone();
         *self.state.active_station.lock().unwrap() = station;
-        *self.state.user_offset_hours.lock().unwrap() = config.offset_hours;
+        *self.state.active_time_mode.lock().unwrap() = slot.time_mode;
+        *self.state.active_gmt_offset_min.lock().unwrap() = slot.gmt_offset_min;
         let freq = station.carrier_freq_hz();
         self.state.carrier_freq_hz.store(freq, Ordering::Relaxed);
         setup_ledc_pwm(freq);
@@ -186,7 +212,8 @@ impl CarrierManager {
 
         // Base the initial frame on the start of the current minute
         let minute_start_sec = (clk_sec - (clk_sec % 60)) as u64;
-        let (frame, _) = generate_frame(station, minute_start_sec, config.offset_hours * 3600, 0);
+        let (frame, _) =
+            generate_frame_for_mode(station, minute_start_sec, slot.time_mode, slot.gmt_offset_min, 0);
         let initial_tick_val = get_tick_level(&frame, now_tick_idx);
         *self.state.tick_buffer.lock().unwrap() = frame;
         self.state.transmit_start_sec.store(clk_sec, Ordering::Relaxed);
@@ -205,9 +232,10 @@ impl CarrierManager {
                 esp_timer_start_periodic(TIMER_HANDLE, 50_000); // 50,000 us = 50 ms
             }
         }
+        let mode_label = format_time_mode(slot.time_mode, slot.gmt_offset_min);
         info!(
-            "[Carrier] Broadcast started for {} ({} Hz, total {}s)",
-            station.station_name(), freq, total_duration
+            "[Carrier] Broadcast started: slot='{}' (#{}), {} ({} Hz, {}, total {}s, source={})",
+            slot.name, slot.id, station.station_name(), freq, mode_label, total_duration, source
         );
     }
 
@@ -237,14 +265,18 @@ impl CarrierManager {
         info!("[Carrier] Broadcast stopped. Carrier OFF.");
     }
 
-    /// Synchronize standby carrier metadata with updated configuration.
+    /// Synchronize standby carrier metadata with updated primary slot configuration.
     /// No-op while a broadcast is actively transmitting.
     pub fn sync_config(&self, config: &AppConfig) {
         if self.state.is_transmitting.load(Ordering::Relaxed) {
             return;
         }
-        *self.state.active_station.lock().unwrap() = config.station;
-        self.state.carrier_freq_hz.store(config.station.carrier_freq_hz(), Ordering::Relaxed);
-        *self.state.user_offset_hours.lock().unwrap() = config.offset_hours;
+        let primary = config.primary();
+        self.state.active_slot_id.store(primary.id, Ordering::Relaxed);
+        *self.state.active_slot_name.lock().unwrap() = primary.name.clone();
+        *self.state.active_station.lock().unwrap() = primary.station;
+        *self.state.active_time_mode.lock().unwrap() = primary.time_mode;
+        *self.state.active_gmt_offset_min.lock().unwrap() = primary.gmt_offset_min;
+        self.state.carrier_freq_hz.store(primary.station.carrier_freq_hz(), Ordering::Relaxed);
     }
 }

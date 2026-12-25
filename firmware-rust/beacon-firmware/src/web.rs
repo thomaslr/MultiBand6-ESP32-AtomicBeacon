@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use beacon_core::config::{AppConfig, ConfigPatch, TransmitRequest};
+use beacon_core::protocols::TimeMode;
 use embedded_svc::http::server::Request;
 use embedded_svc::http::{Headers, Method};
 use embedded_svc::io::{Read, Write};
@@ -16,7 +17,7 @@ use esp_idf_svc::http::server::{Configuration as ServerConfig, EspHttpConnection
 use esp_idf_svc::io::EspIOError;
 use log::info;
 
-use crate::carrier::CarrierManager;
+use crate::carrier::{format_time_mode, CarrierManager};
 use crate::ota::{flash_stream, get_ota_status, update_from_url, OtaUpdateState};
 use crate::sntp::SntpManager;
 use crate::storage::NvsConfigStorage;
@@ -143,9 +144,14 @@ pub fn trigger_ota_check_background(app_state: Arc<Mutex<AppState>>) {
 struct StatusResponse {
     transmitting: bool,
     trigger_source: String,
+    active_slot_id: u8,
+    active_slot_name: String,
     active_station: u8,
     station_name: &'static str,
     carrier_freq: u32,
+    time_mode: TimeMode,
+    gmt_offset_min: i32,
+    effective_utc_offset_sec: i32,
     offset_hours: i32,
     epoch_sec: u64,
     uptime_sec: u32,
@@ -211,16 +217,31 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
         let app = s_status.lock().unwrap();
         let c_state = &app.carrier.state;
         let is_tx = c_state.is_transmitting.load(Ordering::Relaxed);
-        let (station, freq, offset_hours) = if is_tx {
+        let (slot_id, slot_name, station, freq, time_mode, gmt_offset_min) = if is_tx {
             (
+                c_state.active_slot_id.load(Ordering::Relaxed),
+                c_state.active_slot_name.lock().unwrap().clone(),
                 *c_state.active_station.lock().unwrap(),
                 c_state.carrier_freq_hz.load(Ordering::Relaxed),
-                *c_state.user_offset_hours.lock().unwrap(),
+                *c_state.active_time_mode.lock().unwrap(),
+                *c_state.active_gmt_offset_min.lock().unwrap(),
             )
         } else {
-            let st = app.config.station;
-            (st, st.carrier_freq_hz(), app.config.offset_hours)
+            let primary = app.config.primary();
+            (
+                primary.id,
+                primary.name.clone(),
+                primary.station,
+                primary.station.carrier_freq_hz(),
+                primary.time_mode,
+                primary.gmt_offset_min,
+            )
         };
+        let effective_utc_offset_sec = match time_mode {
+            TimeMode::Native => station.native_utc_offset_sec(),
+            TimeMode::CustomGmt => gmt_offset_min * 60,
+        };
+        let offset_hours = (effective_utc_offset_sec - station.native_utc_offset_sec()) / 3600;
         let now_sec = unsafe { esp_idf_svc::sys::time(core::ptr::null_mut()) as u32 };
         let uptime_sec = unsafe { (esp_idf_svc::sys::esp_timer_get_time() / 1_000_000) as u32 };
 
@@ -239,9 +260,14 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
         let resp = StatusResponse {
             transmitting: is_tx,
             trigger_source,
+            active_slot_id: slot_id,
+            active_slot_name: slot_name,
             active_station: station as u8,
             station_name: station.station_name(),
             carrier_freq: freq,
+            time_mode,
+            gmt_offset_min,
+            effective_utc_offset_sec,
             offset_hours,
             epoch_sec: now_sec as u64,
             uptime_sec,
@@ -272,7 +298,7 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
     let s_patch = Arc::clone(&state);
     server.fn_handler("/api/config", Method::Post, move |mut req| {
         let len = req.content_len().unwrap_or(0) as usize;
-        if len > 4096 {
+        if len > 8192 {
             return send_json(req, 400, r#"{"error":"Config payload too large"}"#);
         }
         let mut buf = vec![0u8; len];
@@ -293,10 +319,13 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
                     if app.config.wifi != old_cfg.wifi {
                         apply_wifi_radio_config(&app.config.wifi);
                     }
+                    let primary = app.config.primary();
                     log_diagnostic(&format!(
-                        "Config saved: station={}, offset={}h",
-                        app.config.station.station_name(),
-                        app.config.offset_hours
+                        "Config saved: {} schedule(s), primary='{}' ({}, {})",
+                        app.config.schedules.len(),
+                        primary.name,
+                        primary.station.station_name(),
+                        format_time_mode(primary.time_mode, primary.gmt_offset_min)
                     ));
 
                     if app.config.system.ntp_server != old_cfg.system.ntp_server {
@@ -355,11 +384,13 @@ pub fn create_web_server(state: Arc<Mutex<AppState>>) -> Result<EspHttpServer<'s
                 let _ = sntp.sync(std::time::Duration::from_secs(3));
             }
         }
-        let cur_cfg = app.config.for_manual_broadcast(tx_req.as_ref());
-        app.carrier.start(&cur_cfg, Some(15 * 60), "web");
+        let slot = app.config.slot_for_manual_broadcast(tx_req.as_ref());
+        app.carrier.start_slot(&slot, Some(15 * 60), "web");
         log_diagnostic(&format!(
-            "Web manual broadcast started: {} (15m)",
-            cur_cfg.station.station_name()
+            "Web manual broadcast started: '{}' ({}, {}, 15m)",
+            slot.name,
+            slot.station.station_name(),
+            format_time_mode(slot.time_mode, slot.gmt_offset_min)
         ));
         send_json(req, 200, r#"{"status":"transmitting"}"#)
     })?;

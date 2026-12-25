@@ -17,6 +17,14 @@ pub const TOTAL_FRAME_TICKS: usize = 60 * TSIG_TICKS_PER_SEC; // 1200 ticks
 
 const TSIG_WAVEFORM_SYNC_MARKER: u8 = 0xff;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeMode {
+    #[default]
+    Native,
+    CustomGmt,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum TimeStation {
@@ -176,24 +184,42 @@ fn xmit_bpc(dt: TsigDateTime, _dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX
 // -----------------------------------------------------------------------------
 // DCF77 (Germany, 77.5 kHz)
 // -----------------------------------------------------------------------------
-fn xmit_dcf77(dt: TsigDateTime, _dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX_LEVEL_BYTES]) {
+fn xmit_dcf77(
+    dt: TsigDateTime,
+    _dut1_ms: i16,
+    apply_native_dst: bool,
+    xmit_level: &mut [u8; TIMEPROTO_MAX_LEVEL_BYTES],
+) {
     let mut bits = [0u8; 60];
     bits[20] = 1;
     bits[59] = TSIG_WAVEFORM_SYNC_MARKER;
 
-    let utc_offset = datetime::TSIG_DATETIME_MSECS_HOUR as f64;
-    let utc_timestamp = dt.timestamp - utc_offset;
-    let utc_datetime = datetime::parse_timestamp(utc_timestamp);
+    let cest_offset = if apply_native_dst {
+        let utc_offset = datetime::TSIG_DATETIME_MSECS_HOUR as f64;
+        let utc_timestamp = dt.timestamp - utc_offset;
+        let utc_datetime = datetime::parse_timestamp(utc_timestamp);
 
-    let mut in_mins = 0u32;
-    let is_cest = datetime::is_eu_dst(&utc_datetime, &mut in_mins);
-    let is_xmit_cest = is_cest ^ (in_mins == 1);
+        let mut in_mins = 0u32;
+        let is_cest = datetime::is_eu_dst(&utc_datetime, &mut in_mins);
+        let is_xmit_cest = is_cest ^ (in_mins == 1);
 
-    bits[16] = if in_mins <= 60 { 1 } else { 0 };
-    bits[17] = if is_xmit_cest { 1 } else { 0 };
-    bits[18] = if !is_xmit_cest { 1 } else { 0 };
+        bits[16] = if in_mins <= 60 { 1 } else { 0 };
+        bits[17] = if is_xmit_cest { 1 } else { 0 };
+        bits[18] = if !is_xmit_cest { 1 } else { 0 };
 
-    let cest_offset = if is_xmit_cest { datetime::TSIG_DATETIME_MSECS_HOUR as f64 } else { 0.0 };
+        if is_xmit_cest {
+            datetime::TSIG_DATETIME_MSECS_HOUR as f64
+        } else {
+            0.0
+        }
+    } else {
+        // Keep bits 17 and 18 complementary (non-DST marker) so receivers accept the frame.
+        bits[16] = 0;
+        bits[17] = 0;
+        bits[18] = 1;
+        0.0
+    };
+
     let xmit_offset = datetime::TSIG_DATETIME_MSECS_MIN as f64;
     let xmit_timestamp = dt.timestamp + cest_offset + xmit_offset;
     let xmit_datetime = datetime::parse_timestamp(xmit_timestamp);
@@ -383,7 +409,12 @@ fn xmit_jjy(dt: TsigDateTime, _dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX
 // -----------------------------------------------------------------------------
 // MSF (UK, 60.0 kHz)
 // -----------------------------------------------------------------------------
-fn xmit_msf(dt: TsigDateTime, dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX_LEVEL_BYTES]) {
+fn xmit_msf(
+    dt: TsigDateTime,
+    dut1_ms: i16,
+    apply_native_dst: bool,
+    xmit_level: &mut [u8; TIMEPROTO_MAX_LEVEL_BYTES],
+) {
     let mut bits = [0u8; 60];
     bits[0] = TSIG_WAVEFORM_SYNC_MARKER;
 
@@ -401,10 +432,13 @@ fn xmit_msf(dt: TsigDateTime, dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX_
     bits[7 + lt0] = if dut1 >= 7 { 1 } else { 0 };
     bits[8 + lt0] = if dut1 >= 8 { 1 } else { 0 };
 
-    let mut in_mins = 0u32;
-    let is_bst = datetime::is_eu_dst(&dt, &mut in_mins);
-
-    let is_xmit_bst = is_bst ^ (in_mins == 1);
+    let (is_xmit_bst, in_mins) = if apply_native_dst {
+        let mut mins = 0u32;
+        let is_bst = datetime::is_eu_dst(&dt, &mut mins);
+        (is_bst ^ (mins == 1), mins)
+    } else {
+        (false, datetime::TSIG_DATETIME_NOT_SOON)
+    };
     let bst_offset = if is_xmit_bst { datetime::TSIG_DATETIME_MSECS_HOUR as f64 } else { 0.0 };
     let xmit_offset = datetime::TSIG_DATETIME_MSECS_MIN as f64;
     let xmit_timestamp = dt.timestamp + bst_offset + xmit_offset;
@@ -523,7 +557,12 @@ fn xmit_msf(dt: TsigDateTime, dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX_
 // -----------------------------------------------------------------------------
 // WWVB (USA, 60.0 kHz)
 // -----------------------------------------------------------------------------
-fn xmit_wwvb(dt: TsigDateTime, dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX_LEVEL_BYTES]) {
+fn xmit_wwvb(
+    dt: TsigDateTime,
+    dut1_ms: i16,
+    apply_native_dst: bool,
+    xmit_level: &mut [u8; TIMEPROTO_MAX_LEVEL_BYTES],
+) {
     let mut bits = [0u8; 60];
     bits[0] = TSIG_WAVEFORM_SYNC_MARKER;
     bits[9] = TSIG_WAVEFORM_SYNC_MARKER;
@@ -595,10 +634,15 @@ fn xmit_wwvb(dt: TsigDateTime, dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX
     bits[53] = year & 1;
 
     bits[55] = if datetime::is_leap(dt.year) { 1 } else { 0 };
-    let mut dst_end = 0u8;
-    // NIST WWVB spec: Bit 57 = DST status at 00:00 UTC today, Bit 58 = DST status at 24:00 UTC today
-    bits[57] = datetime::is_us_dst(&dt, &mut dst_end);
-    bits[58] = dst_end;
+    if apply_native_dst {
+        let mut dst_end = 0u8;
+        // NIST WWVB spec: Bit 57 = DST status at 00:00 UTC today, Bit 58 = DST status at 24:00 UTC today
+        bits[57] = datetime::is_us_dst(&dt, &mut dst_end);
+        bits[58] = dst_end;
+    } else {
+        bits[57] = 0;
+        bits[58] = 0;
+    }
 
     let mut j = 0usize;
     for &b in &bits {
@@ -623,6 +667,49 @@ fn xmit_wwvb(dt: TsigDateTime, dut1_ms: i16, xmit_level: &mut [u8; TIMEPROTO_MAX
     }
 }
 
+fn generate_frame_inner(
+    station: TimeStation,
+    epoch_sec: u64,
+    total_offset_sec: i32,
+    apply_native_dst: bool,
+    dut1_ms: i16,
+) -> ([u8; TIMEPROTO_MAX_LEVEL_BYTES], u16) {
+    let mut out_level = [0u8; TIMEPROTO_MAX_LEVEL_BYTES];
+    let num_ticks = TOTAL_FRAME_TICKS as u16;
+
+    let adjusted_timestamp_ms = ((epoch_sec as f64) + (total_offset_sec as f64)) * 1000.0;
+    let dt = datetime::parse_timestamp(adjusted_timestamp_ms);
+
+    match station {
+        TimeStation::Bpc => xmit_bpc(dt, dut1_ms, &mut out_level),
+        TimeStation::Dcf77 => xmit_dcf77(dt, dut1_ms, apply_native_dst, &mut out_level),
+        TimeStation::Jjy40 | TimeStation::Jjy60 => xmit_jjy(dt, dut1_ms, &mut out_level),
+        TimeStation::Msf => xmit_msf(dt, dut1_ms, apply_native_dst, &mut out_level),
+        TimeStation::Wwvb => xmit_wwvb(dt, dut1_ms, apply_native_dst, &mut out_level),
+    }
+
+    (out_level, num_ticks)
+}
+
+/// Generates a full 60-second frame bitstream using either the station's native timezone
+/// (with automatic EU/UK/US DST) or a fixed custom GMT/UTC offset (DST disabled).
+pub fn generate_frame_for_mode(
+    station: TimeStation,
+    epoch_sec: u64,
+    time_mode: TimeMode,
+    gmt_offset_min: i32,
+    dut1_ms: i16,
+) -> ([u8; TIMEPROTO_MAX_LEVEL_BYTES], u16) {
+    match time_mode {
+        TimeMode::Native => {
+            generate_frame_inner(station, epoch_sec, station.native_utc_offset_sec(), true, dut1_ms)
+        }
+        TimeMode::CustomGmt => {
+            generate_frame_inner(station, epoch_sec, gmt_offset_min * 60, false, dut1_ms)
+        }
+    }
+}
+
 /// Generates a full 60-second frame bitstream for the given timestamp.
 pub fn generate_frame(
     station: TimeStation,
@@ -630,20 +717,6 @@ pub fn generate_frame(
     user_offset_sec: i32,
     dut1_ms: i16,
 ) -> ([u8; TIMEPROTO_MAX_LEVEL_BYTES], u16) {
-    let mut out_level = [0u8; TIMEPROTO_MAX_LEVEL_BYTES];
-    let num_ticks = TOTAL_FRAME_TICKS as u16;
-
     let total_offset_sec = station.native_utc_offset_sec() + user_offset_sec;
-    let adjusted_timestamp_ms = ((epoch_sec as f64) + (total_offset_sec as f64)) * 1000.0;
-    let dt = datetime::parse_timestamp(adjusted_timestamp_ms);
-
-    match station {
-        TimeStation::Bpc => xmit_bpc(dt, dut1_ms, &mut out_level),
-        TimeStation::Dcf77 => xmit_dcf77(dt, dut1_ms, &mut out_level),
-        TimeStation::Jjy40 | TimeStation::Jjy60 => xmit_jjy(dt, dut1_ms, &mut out_level),
-        TimeStation::Msf => xmit_msf(dt, dut1_ms, &mut out_level),
-        TimeStation::Wwvb => xmit_wwvb(dt, dut1_ms, &mut out_level),
-    }
-
-    (out_level, num_ticks)
+    generate_frame_inner(station, epoch_sec, total_offset_sec, true, dut1_ms)
 }

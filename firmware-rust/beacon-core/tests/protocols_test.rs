@@ -3,7 +3,8 @@
 // Commercial licensing available — see LICENSE for details.
 
 use beacon_core::protocols::{
-    generate_frame, get_tick_level, TimeStation, TIMEPROTO_MAX_LEVEL_BYTES, TSIG_TICKS_PER_SEC,
+    generate_frame, generate_frame_for_mode, get_tick_level, TimeMode, TimeStation,
+    TIMEPROTO_MAX_LEVEL_BYTES, TSIG_TICKS_PER_SEC,
 };
 
 const TEST_EPOCH: u64 = 1791289800; // 2026-10-06 12:30:00 UTC
@@ -167,4 +168,128 @@ fn test_msf_dut1_encodes_bit_b_with_bit_a_zero() {
             );
         }
     }
+}
+
+fn sec_low_ticks(buf: &[u8], sec: usize) -> usize {
+    let base = sec * TSIG_TICKS_PER_SEC;
+    (0..TSIG_TICKS_PER_SEC)
+        .filter(|&t| !get_tick_level(buf, base + t))
+        .count()
+}
+
+fn sec_high_ticks(buf: &[u8], sec: usize) -> usize {
+    let base = sec * TSIG_TICKS_PER_SEC;
+    (0..TSIG_TICKS_PER_SEC)
+        .filter(|&t| get_tick_level(buf, base + t))
+        .count()
+}
+
+fn decode_dcf77_bit(buf: &[u8], sec: usize) -> u8 {
+    // 100ms low (2 ticks) = 0, 200ms low (4 ticks) = 1
+    if sec_low_ticks(buf, sec) == 4 { 1 } else { 0 }
+}
+
+fn decode_msf_bit_a(buf: &[u8], sec: usize) -> u8 {
+    // Standard seconds: 100ms low (2 ticks) = 0, 200ms low (4 ticks) = 1
+    // Seconds 53..=58 have +100ms secondary minute marker: 200ms (4) = 0, 300ms (6) = 1
+    let lo = sec_low_ticks(buf, sec);
+    let thresh = if (53..=58).contains(&sec) { 6 } else { 4 };
+    if lo == thresh { 1 } else { 0 }
+}
+
+fn decode_wwvb_bit(buf: &[u8], sec: usize) -> u8 {
+    // 200ms low (4 ticks) = 0, 500ms low (10 ticks) = 1
+    if sec_low_ticks(buf, sec) == 10 { 1 } else { 0 }
+}
+
+fn decode_jjy_bit(buf: &[u8], sec: usize) -> u8 {
+    // 800ms high (16 ticks) = 0, 500ms high (10 ticks) = 1
+    if sec_high_ticks(buf, sec) == 10 { 1 } else { 0 }
+}
+
+fn decode_bpc_dsec_val(buf: &[u8], sec: usize) -> u8 {
+    // 100ms * (val + 1) low -> 2 ticks per 100ms
+    (sec_low_ticks(buf, sec) / 2 - 1) as u8
+}
+
+#[test]
+fn test_custom_gmt_disables_dst_for_dcf77_msf_wwvb() {
+    // 2026-07-15 12:30:00 UTC (summer in EU, UK, and US)
+    const SUMMER_EPOCH: u64 = 1784118600;
+
+    // DCF77 CustomGmt UTC+08:00 (+480 min) => 20:30 (+1m lookahead => 20:31)
+    let (dcf_buf, _) =
+        generate_frame_for_mode(TimeStation::Dcf77, SUMMER_EPOCH, TimeMode::CustomGmt, 480, 0);
+    let bits: Vec<u8> = (0..60).map(|s| decode_dcf77_bit(&dcf_buf, s)).collect();
+    assert_eq!(bits[16], 0, "DCF77 DST announcement must be 0 in CustomGmt");
+    assert_eq!(bits[17], 0, "DCF77 CEST bit must be 0 in CustomGmt");
+    assert_eq!(bits[18], 1, "DCF77 CET bit must remain 1 (complementary)");
+    assert_eq!(bits[20], 1, "DCF77 start-of-time bit must be 1");
+    let min = bits[21] + 2 * bits[22] + 4 * bits[23] + 8 * bits[24]
+        + 10 * (bits[25] + 2 * bits[26] + 4 * bits[27]);
+    let hour = bits[29] + 2 * bits[30] + 4 * bits[31] + 8 * bits[32]
+        + 10 * (bits[33] + 2 * bits[34]);
+    let day = bits[36] + 2 * bits[37] + 4 * bits[38] + 8 * bits[39]
+        + 10 * (bits[40] + 2 * bits[41]);
+    let mon = bits[45] + 2 * bits[46] + 4 * bits[47] + 8 * bits[48] + 10 * bits[49];
+    let year = bits[50] + 2 * bits[51] + 4 * bits[52] + 8 * bits[53]
+        + 10 * (bits[54] + 2 * bits[55] + 4 * bits[56] + 8 * bits[57]);
+    assert_eq!((year, mon, day, hour, min), (26, 7, 15, 20, 31));
+    assert_eq!(bits[21..=28].iter().sum::<u8>() % 2, 0, "DCF77 minute parity");
+    assert_eq!(bits[29..=35].iter().sum::<u8>() % 2, 0, "DCF77 hour parity");
+    assert_eq!(bits[36..=58].iter().sum::<u8>() % 2, 0, "DCF77 date parity");
+
+    // DCF77 CustomGmt UTC+05:30 (+330 min) => 18:00 (+1m lookahead => 18:01)
+    let (dcf_ist, _) =
+        generate_frame_for_mode(TimeStation::Dcf77, SUMMER_EPOCH, TimeMode::CustomGmt, 330, 0);
+    let ist_bits: Vec<u8> = (0..60).map(|s| decode_dcf77_bit(&dcf_ist, s)).collect();
+    let ist_min = ist_bits[21] + 2 * ist_bits[22] + 4 * ist_bits[23] + 8 * ist_bits[24]
+        + 10 * (ist_bits[25] + 2 * ist_bits[26] + 4 * ist_bits[27]);
+    let ist_hour = ist_bits[29] + 2 * ist_bits[30] + 4 * ist_bits[31] + 8 * ist_bits[32]
+        + 10 * (ist_bits[33] + 2 * ist_bits[34]);
+    assert_eq!((ist_hour, ist_min), (18, 1));
+    assert_eq!(ist_bits[17], 0);
+    assert_eq!(ist_bits[18], 1);
+
+    // MSF CustomGmt UTC+08:00 (+480 min) => 20:30 (+1m lookahead => 20:31)
+    let (msf_buf, _) =
+        generate_frame_for_mode(TimeStation::Msf, SUMMER_EPOCH, TimeMode::CustomGmt, 480, 0);
+    let mb: Vec<u8> = (0..60).map(|s| decode_msf_bit_a(&msf_buf, s)).collect();
+    assert_eq!(mb[53], 0, "MSF BST change-soon bit must be 0");
+    assert_eq!(mb[58], 0, "MSF BST active bit must be 0");
+    let m_hour = 20 * mb[39] + 10 * mb[40] + 8 * mb[41] + 4 * mb[42] + 2 * mb[43] + mb[44];
+    let m_min = 40 * mb[45] + 20 * mb[46] + 10 * mb[47] + 8 * mb[48] + 4 * mb[49] + 2 * mb[50] + mb[51];
+    assert_eq!((m_hour, m_min), (20, 31));
+    assert_eq!(mb[17..=24].iter().sum::<u8>() % 2 + mb[54], 1, "MSF year odd parity");
+    assert_eq!(mb[25..=35].iter().sum::<u8>() % 2 + mb[55], 1, "MSF date odd parity");
+    assert_eq!(mb[36..=38].iter().sum::<u8>() % 2 + mb[56], 1, "MSF dow odd parity");
+    assert_eq!(mb[39..=51].iter().sum::<u8>() % 2 + mb[57], 1, "MSF time odd parity");
+
+    // WWVB CustomGmt UTC+08:00 (+480 min) => 20:30, DST bits cleared
+    let (wwvb_buf, _) =
+        generate_frame_for_mode(TimeStation::Wwvb, SUMMER_EPOCH, TimeMode::CustomGmt, 480, 0);
+    let wb: Vec<u8> = (0..60).map(|s| decode_wwvb_bit(&wwvb_buf, s)).collect();
+    assert_eq!(wb[57], 0, "WWVB DST start bit must be 0");
+    assert_eq!(wb[58], 0, "WWVB DST end bit must be 0");
+    let w_min = 40 * wb[1] + 20 * wb[2] + 10 * wb[3] + 8 * wb[5] + 4 * wb[6] + 2 * wb[7] + wb[8];
+    let w_hour = 20 * wb[12] + 10 * wb[13] + 8 * wb[15] + 4 * wb[16] + 2 * wb[17] + wb[18];
+    assert_eq!((w_hour, w_min), (20, 30));
+
+    // JJY60 CustomGmt UTC+08:00 (+480 min) => 20:30
+    let (jjy_buf, _) =
+        generate_frame_for_mode(TimeStation::Jjy60, SUMMER_EPOCH, TimeMode::CustomGmt, 480, 0);
+    let jb: Vec<u8> = (0..60).map(|s| decode_jjy_bit(&jjy_buf, s)).collect();
+    let j_min = 40 * jb[1] + 20 * jb[2] + 10 * jb[3] + 8 * jb[5] + 4 * jb[6] + 2 * jb[7] + jb[8];
+    let j_hour = 20 * jb[12] + 10 * jb[13] + 8 * jb[15] + 4 * jb[16] + 2 * jb[17] + jb[18];
+    assert_eq!((j_hour, j_min), (20, 30));
+
+    // BPC CustomGmt UTC-05:00 (-300 min) => 07:30
+    let (bpc_buf, _) =
+        generate_frame_for_mode(TimeStation::Bpc, SUMMER_EPOCH, TimeMode::CustomGmt, -300, 0);
+    let b_hour12 = (decode_bpc_dsec_val(&bpc_buf, 3) << 2) | decode_bpc_dsec_val(&bpc_buf, 4);
+    let b_min = (decode_bpc_dsec_val(&bpc_buf, 5) << 4)
+        | (decode_bpc_dsec_val(&bpc_buf, 6) << 2)
+        | decode_bpc_dsec_val(&bpc_buf, 7);
+    let b_pm = (decode_bpc_dsec_val(&bpc_buf, 10) >> 1) & 1;
+    assert_eq!((b_pm, b_hour12, b_min), (0, 7, 30));
 }

@@ -5,6 +5,18 @@ All notable changes to the MultiBand 6 ESP32 Atomic Beacon project will be docum
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.27] - 2026-12-25
+
+### Added
+- Multi-schedule support with up to 6 independent daily broadcast slots (Slot 1 is the Primary slot used by the physical bedside button and standby clock)
+- Per-slot Time Mode selector: **Native Tower Time** (real tower timezone + automatic DST) or **Custom GMT/UTC Offset** (`UTC-12:00` to `UTC+14:00` in 15-minute increments) to emulate fixed local/custom time on any tower frequency
+- Disabled automatic EU/UK/US DST shifts and DST flags for DCF77, MSF, and WWVB in Custom GMT mode while preserving valid parity, DCF77 complementary bits 17/18, and +1-minute lookahead
+- Web UI expandable slot cards with "Use Local Time" shortcut, live encoded-time preview, WWVB Custom GMT note, per-slot 15-minute broadcast button, and UTC overlap warning banner
+
+### Changed
+- Non-interrupting schedule collision handling: conflicting slots are skipped for that day and logged to Diagnostics rather than interrupting an active broadcast
+- Automatically migrate legacy single-schedule NVS configs into the new multi-schedule format (converting non-zero `offset_hours` to the equivalent Custom GMT offset) and expanded NVS buffer to 4 KB / `/api/config` limit to 8 KB
+
 ## [0.1.26] - 2026-12-13
 
 ### Changed
